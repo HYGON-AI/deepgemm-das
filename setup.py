@@ -51,6 +51,8 @@ GFX936_GFX938_SHARED_SOURCES = [
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_sparse.cu',
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_grouped_sparse.cu',
     'csrc/arch/gfx936_gfx938_shared/m_grouped_int8_gemm_nt_masked_pair32.cu',
+    'csrc/arch/gfx936_gfx938_shared/m_grouped_int8_gemm_nt_masked_actop_fused.cu',
+    'csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_masked_actop_fused.cu',
     'csrc/arch/gfx936_gfx938_shared/m_grouped_int8_gemm_nt_contiguous_pair32.cu',
     'csrc/arch/gfx936_gfx938_shared/mega_mhc.cu',
 ]
@@ -375,6 +377,8 @@ BUILD_ONLY_W8A16_SOURCES = [
 ]
 
 BUILD_ONLY_W4A8_MASKED_SOURCES = [
+    ('./csrc/arch/wrapper/m_grouped_w4a8_gemm_nt_masked_actop_fused.cu', 'wrapper'),
+    ('./csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_masked_actop_fused.cu', 'gfx936_gfx938_shared'),
     ('./csrc/common/deepgemm_ops.cpp', 'common'),
     ('./csrc/arch/wrapper/m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc.cu', 'wrapper'),
     ('./csrc/arch/wrapper/m_grouped_marlin_w4a8_gemm_nt_masked.cu', 'wrapper'),
