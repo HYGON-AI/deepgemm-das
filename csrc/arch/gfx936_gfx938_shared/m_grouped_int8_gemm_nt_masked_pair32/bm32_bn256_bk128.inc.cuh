@@ -115,28 +115,21 @@ __device__ __forceinline__ uint32x4 buffer_resource(const void* pointer,
                     size_bytes, 0x00020000u};
 }
 
+// Fixed lane address is hoisted out of the K loop; round offsets use SGPRs.
 __device__ __forceinline__ void load_a_stage(
-    int8_t* shared, const uint32x4& resource, int producer_id,
-    int lane_id, int size_k, int stage_id, int valid_rows) {
-  // Materialize loader addresses at the use site, not across the persistent loop.
-  asm volatile("" : "+s"(producer_id));
-  const int row_group = lane_id >> 3;
-  const int k_panel = ((lane_id & 7) ^ row_group) * 16;
-  const int stage_offset = (stage_id & 1) * kAStageBytes;
-  const int producer_row = producer_id * kProducerRows;
+    int8_t* shared, const uint32x4& resource,
+    const uint32_t (&lane_offsets)[kProducerRows / 8], int stage_id, int valid_rows) {
+  const uint32_t stage_offset = (stage_id & 1) * kAStageBytes;
 #pragma unroll
   for (int panel = 0; panel < kProducerRows / 8; ++panel) {
-    // Uniform per-wave bound: do not issue loads for wholly invalid panels.
-    if (producer_row + panel * 8 >= valid_rows) break;
-    const int global_offset =
-        (producer_row + row_group + panel * 8) * size_k +
-        stage_id * kBlockK + k_panel;
-    int8_t* destination = shared + stage_offset + producer_id * kASlabBytes +
-                          panel * 1024;
-    __builtin_hcu_raw_buffer_load_lds(
-        resource,
-        (__attribute__((address_space(3))) int*)destination,
-        16, global_offset, 0, 0, 0);
+    if (panel * 8 >= valid_rows) break;
+    const uint32_t scalar_offset = static_cast<uint32_t>(stage_id) * kBlockK;
+    const uint32_t destination = static_cast<uint32_t>(
+        reinterpret_cast<uintptr_t>(shared)) + stage_offset + panel * 1024;
+    asm volatile("s_mov_b32 m0, %0\n\t"
+                 "buffer_load_dwordx4 %1, %2, %3 offen lds\n"
+                 :: "s"(destination), "v"(lane_offsets[panel]), "s"(resource),
+                    "s"(scalar_offset) : "memory");
   }
 }
 
@@ -151,17 +144,13 @@ __device__ __forceinline__ void read_a_half(uint32_t base, Int8Fragment (&fragme
   }
 }
 
+// Lane swizzle and N32/K64 strides are prepared once per tile.
 __device__ __forceinline__ void load_b_packet(
-    BPacket& packet, const uint32x4& resource, int stage_id,
-    int size_n, int consumer_id, int col_base, int lane_id) {
-  // Keep packet index intermediates local to this load.
-  asm volatile("" : "+s"(size_n), "+s"(consumer_id), "+s"(col_base));
-  const int n32_count = static_cast<uint32_t>(size_n) / 32;
-  const int n32_band = static_cast<uint32_t>(col_base) / 32 + consumer_id;
-  const uint32_t lane_offset = lane_id * 16;
+    BPacket& packet, const uint32x4& resource, uint32_t lane_offset,
+    uint32_t stage_offset, uint32_t half_stride) {
 #pragma unroll
   for (int half = 0; half < 2; ++half) {
-    const uint32_t scalar_offset = ((stage_id*2+half)*n32_count+n32_band)*2048;
+    const uint32_t scalar_offset = stage_offset + half * half_stride;
     asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:0\n"
                  : "=v"(packet.fragment[half*2].words)
                  : "v"(lane_offset), "s"(resource), "s"(scalar_offset) : "memory");
@@ -273,9 +262,15 @@ __device__ __forceinline__ void consumer_body(
     const uint32x4 weight_resource = buffer_resource(
         params.weights + static_cast<int64_t>(expert) * size_n * size_k,
         static_cast<uint32_t>(size_n * size_k));
+    const uint32_t b_lane_offset = static_cast<uint32_t>(lane_id) * 16u;
+    const uint32_t b_tile_offset = static_cast<uint32_t>(
+        __builtin_hcu_readfirstlane(output_column(col_base, consumer_id * 32))) * 64u;
+    const uint32_t b_half_stride = static_cast<uint32_t>(
+        __builtin_hcu_readfirstlane(size_n)) * 64u;
     auto load_weights = [&](BPacket& packet, int stage) {
-        const int weight_column = output_column(col_base, consumer_id * 32);
-        load_b_packet(packet, weight_resource, stage, size_n, 0, weight_column, lane_id);
+        load_b_packet(packet, weight_resource, b_lane_offset,
+            b_tile_offset + static_cast<uint32_t>(stage) * (2u * b_half_stride),
+            b_half_stride);
     };
     Int8Fragment a_fragments[kMSubtiles];
     const uint32_t shared_base = static_cast<uint32_t>(
@@ -287,12 +282,17 @@ __device__ __forceinline__ void consumer_body(
         ((col_group ^ (row_in_tile & 7)) * 16);
     const uint32_t a_base_second = shared_base + row_in_tile * kBlockK +
         (((col_group + 4) ^ (row_in_tile & 7)) * 16);
+    const uint32_t a_lane_offset = (lane_id >> 3) * static_cast<uint32_t>(size_k)
+        + (((lane_id & 7) ^ (lane_id >> 3)) * 16u);
+    uint32_t a_lane_offsets[kProducerRows / 8];
+    #pragma unroll
+    for (int panel = 0; panel < kProducerRows / 8; ++panel)
+        a_lane_offsets[panel] = a_lane_offset + panel * 8u * size_k;
     const uint32x4 a_resource = buffer_resource(a_base,
         static_cast<uint32_t>(valid_rows * params.size_k));
     auto load_next_a = [&](int stage) {
         if (consumer_id < kALoaderWaves) {
-            load_a_stage(shared, a_resource, consumer_id, lane_id,
-                         params.size_k, stage, valid_rows);
+            load_a_stage(shared, a_resource, a_lane_offsets, stage, valid_rows);
         }
     };
     load_next_a(0);

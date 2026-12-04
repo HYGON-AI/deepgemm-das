@@ -1,4 +1,20 @@
 // SPDX-License-Identifier: MIT
+#define W4A8_MASKED_ACTOP_FUSED_PYBIND \
+    m.def("m_grouped_w4a8_gemm_nt_masked_actop_fused", \
+        &deepgemm::dispatch::m_grouped_w4a8_gemm_nt_masked_actop_fused, \
+        "m_grouped_w4a8_gemm_nt_masked_actop_fused", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("masked_m"), \
+        py::arg("output"), \
+        py::arg("enable_overlap"), \
+        py::arg("signal"), \
+        py::arg("mode"), \
+        py::arg("activation_type") = 0, \
+        py::arg("alpha") = 1.0, \
+        py::arg("limit") = 7.0);
 
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #define M_GROUP_GEMM_NT_CONTIGUOUS_PYBIND \
@@ -335,6 +351,22 @@
         py::arg("activation_type") = 0, \
         py::arg("alpha") = 1.0, \
         py::arg("limit") = 7.0); \
+    m.def("m_grouped_int8_gemm_nt_masked_actop_fused", \
+        &deepgemm::dispatch::m_grouped_int8_gemm_nt_masked_actop_fused, \
+        "m_grouped_int8_gemm_nt_masked_actop_fused", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("masked_m"), \
+        py::arg("output"), \
+        py::arg("enable_overlap"), \
+        py::arg("signal"), \
+        py::arg("mode"), \
+        py::arg("activation_type") = 0, \
+        py::arg("alpha") = 1.0, \
+        py::arg("limit") = 7.0); \
+    W4A8_MASKED_ACTOP_FUSED_PYBIND; \
     m.def("m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2", \
         &deepgemm::dispatch::m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2, \
         "m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2", \
