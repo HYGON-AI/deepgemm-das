@@ -843,17 +843,26 @@ void mega_moe_fp8_kernel_unified(
     }
 
     // =====================================================================
-    // DISPATCH BLOCKS: O2b/O5 chunk pull of FP8 tokens
+    // DISPATCH PULL (+ HT Cooperative All-SM Warmup Pull)
     // =====================================================================
-    if (is_dispatch_block) {
-        DG_PROF_TS(4);  // dsp: t_pull_start
-        DG_PHASE(5, 0);
+    if (is_dispatch_block || !kLLGemm) {
+        if (is_dispatch_block) {
+            DG_PROF_TS(4);  // dsp: t_pull_start
+            DG_PHASE(5, 0);
+        } else {
+            DG_PROF_TS(1);  // epi: t_crossrole_done
+            DG_PHASE(10, 0);
+        }
 
         // O2b (8-token work-conserving chunk pull) + O5 (explicit 2-buffer
         // software pipeline + 1 arrival atomic per chunk) + D3 producer.
+        // For HT, all kNumSMs warps pull kWarmupChunks lock-free striped
+        // chunks first (< 320 ring blocks -> ring_gen == 0) so epilogue SMs
+        // enter L1 with initial m-blocks warm in L2 instead of spinning on l1_wait.
         scheduler.fetch_expert_recv_count();
 
         constexpr uint32_t kPullChunk = 8;
+        constexpr uint32_t kWarmupChunks = kLLGemm ? 0u : 128u;
         static_assert(BLOCK_M % kPullChunk == 0,
                       "BLOCK_M must be a multiple of kPullChunk");
         constexpr uint32_t kNumInt4 = kHidden / 16;
@@ -908,14 +917,33 @@ void mega_moe_fp8_kernel_unified(
 #ifdef DG_MEGA_PROF
         uint32_t prof_pull_tokens = 0;
 #endif
+        uint32_t warmup_c = warp_idx * kNumSMs + sm_idx;
+        bool doing_warmup = (!kLLGemm && kWarmupChunks > 0u);
         while (true) {
             uint32_t chunk_idx = 0;
-            if (lane == 0) {
-                chunk_idx = __hip_atomic_fetch_add(
-                    workspace.get_dispatch_chunk_cursor_ptr(), 1u,
-                    __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            if (doing_warmup) {
+                if (warmup_c < kWarmupChunks) {
+                    chunk_idx = warmup_c;
+                    warmup_c += kNumTotalWarps * kNumSMs;
+                } else {
+                    doing_warmup = false;
+                    if (!is_dispatch_block)
+                        break;
+                    if (lane == 0) {
+                        chunk_idx = kWarmupChunks + __hip_atomic_fetch_add(
+                            workspace.get_dispatch_chunk_cursor_ptr(), 1u,
+                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                    chunk_idx = broadcast_lane0(chunk_idx);
+                }
+            } else {
+                if (lane == 0) {
+                    chunk_idx = kWarmupChunks + __hip_atomic_fetch_add(
+                        workspace.get_dispatch_chunk_cursor_ptr(), 1u,
+                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                }
+                chunk_idx = broadcast_lane0(chunk_idx);
             }
-            chunk_idx = broadcast_lane0(chunk_idx);
 
             int old_expert_idx = current_expert_idx;
             while (chunk_idx >= expert_end_chunk) {
@@ -1268,19 +1296,23 @@ void mega_moe_fp8_kernel_unified(
 
         // __syncthreads();  // all dispatch warps done -- redundant, 635 syncs before L2 GEMM
         // Dispatch blocks fall through to L2 section
-        DG_PROF_TS(5);  // dsp: t_pull_done
-        DG_PHASE(6, 0);
+        if (is_dispatch_block) {
+            DG_PROF_TS(5);  // dsp: t_pull_done
+            DG_PHASE(6, 0);
 #ifdef DG_MEGA_PROF
-        if (prof != nullptr && thread_idx == 0)
-            prof[sm_idx * kProfSlots + 11] = prof_pull_tokens;
+            if (prof != nullptr && thread_idx == 0)
+                prof[sm_idx * kProfSlots + 11] = prof_pull_tokens;
 #endif
+        }
     }
     // =====================================================================
     // EPILOGUE BLOCKS: L1 GEMM
     // =====================================================================
     if (!is_dispatch_block) {
-        DG_PROF_TS(1);  // epi: t_crossrole_done
-        DG_PHASE(10, 0);
+        if constexpr (kLLGemm) {
+            DG_PROF_TS(1);  // epi: t_crossrole_done
+            DG_PHASE(10, 0);
+        }
 
         // Subset barrier state is only used by BM256 HT GEMM.
         if constexpr (!kLLGemm && BLOCK_M == 256) {
@@ -1749,7 +1781,7 @@ void mega_moe_fp8_kernel_unified(
             scheduler.for_each_l1_block(run_l1_tile);
         } else {
             scheduler.for_each_l1_block_dynamic(
-                workspace.get_l1_tile_cursor_ptr(), &smem_tile_id, run_l1_tile);
+                workspace.get_l1_tile_cursor_ptr(), &smem_tile_id, run_l1_tile, true);
         }
         __syncthreads();  // L1 done for this epilogue block
         DG_PROF_TS(2);  // epi: t_l1_done
