@@ -549,6 +549,21 @@ void mega_moe_fp8_kernel_unified(
         : (((BLOCK_M == 128 || BLOCK_M == 64) && kNumTotalWarps <= 12)
                ? 4u : 3u);
     __shared__ __align__(16) char a_lds_ht[kLLGemm ? 16 : kAStagesHT * BLOCK_M * BLOCK_K];
+    constexpr uint32_t kL2TileNCheck = kUseL2W12X ? kL2WideN : BLOCK_N;
+    constexpr uint32_t kL2WarpsCheck = kUseL2W12X ? 12u : kNumMathWarpsL2;
+    constexpr bool kL2DirectScatter =
+        !kLLGemm && (DG_MEGAMOE_DBUG == 0) && (BLOCK_M == 128) &&
+        (kAStagesHT * BLOCK_M * BLOCK_K >= 16u * (kL2TileNCheck + 8u) * sizeof(hip_bfloat16)) &&
+        (((kL2WarpsCheck * 64u) % (kL2TileNCheck / 8u)) == 0) &&
+        (!kUseL2W12X || !kL2HasTail ||
+         ((8u * 64u) % (kL2TailN / 8u) == 0 &&
+          kAStagesHT * BLOCK_M * BLOCK_K >= 16u * (kL2TailN + 8u) * sizeof(hip_bfloat16)));
+    constexpr bool kUseInt8Combine =
+        kL2DirectScatter && (kHidden % 1024u == 0) &&
+        (kHidden + (kHidden / 64u) * sizeof(float) <= kHidden * sizeof(hip_bfloat16)) &&
+        ((kL2TileNCheck == 768u && kL2WarpsCheck == 12u) ||
+         (kL2TileNCheck == 512u && kL2WarpsCheck == 8u)) &&
+        (kUseL2W12X ? (!kL2HasTail || kL2TailN == 512u) : (L2_SHAPE_N % BLOCK_N == 0));
 
     // Per-warp expert counts for the scheduler live in registers now
     // (MegaMoEScheduler::stored_expert_counts); no SMEM table needed.
@@ -1989,16 +2004,6 @@ void mega_moe_fp8_kernel_unified(
             hip_bfloat16* const l2_output = reinterpret_cast<hip_bfloat16*>(
                 slices.l2_output_buffer.get_data_buffer(sm_idx));
 
-            constexpr uint32_t kL2TileNCheck = kUseL2W12X ? kL2WideN : BLOCK_N;
-            constexpr uint32_t kL2WarpsCheck = kUseL2W12X ? 12u : kNumMathWarpsL2;
-            constexpr bool kL2DirectScatter =
-                !kLLGemm && (DG_MEGAMOE_DBUG == 0) && (BLOCK_M == 128) &&
-                (kAStagesHT * BLOCK_M * BLOCK_K >= 16u * (kL2TileNCheck + 8u) * sizeof(hip_bfloat16)) &&
-                (((kL2WarpsCheck * 64u) % (kL2TileNCheck / 8u)) == 0) &&
-                (!kUseL2W12X || !kL2HasTail ||
-                 ((8u * 64u) % (kL2TailN / 8u) == 0 &&
-                  kAStagesHT * BLOCK_M * BLOCK_K >= 16u * (kL2TailN + 8u) * sizeof(hip_bfloat16)));
-
             if constexpr (kLLGemm) {
                 // ---- LL GEMM: groupwise tile over raw 3D weights, output
                 // staged in SMEM (smem_l2_out) ----
@@ -2093,7 +2098,7 @@ void mega_moe_fp8_kernel_unified(
                                 gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                          kHTGroupSize, 64, kL2WideN, BLOCK_K,
                                          12, kIsInt8, true, kAStagesHT, kRegOptTileKernel,
-                                         kL2DirectScatter, kALdsCap>(
+                                         kL2DirectScatter, kALdsCap, kUseInt8Combine>(
                                     matrixA, l2_weights, expert_b_base_l2,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m, l2_output,
@@ -2109,7 +2114,7 @@ void mega_moe_fp8_kernel_unified(
                                 gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                          kHTGroupSize, BLOCK_M, kL2WideN, BLOCK_K,
                                          12, kIsInt8, true, kAStagesHT, kRegOptTileKernel,
-                                         kL2DirectScatter, kALdsCap>(
+                                         kL2DirectScatter, kALdsCap, kUseInt8Combine>(
                                     matrixA, l2_weights, expert_b_base_l2,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m, l2_output,
@@ -2127,7 +2132,7 @@ void mega_moe_fp8_kernel_unified(
                                 gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                          kHTGroupSize, 64, kL2TailN, BLOCK_K,
                                          8, kIsInt8, true, kAStagesHT, kRegOptTileKernel,
-                                         kL2DirectScatter, kALdsCap>(
+                                         kL2DirectScatter, kALdsCap, kUseInt8Combine>(
                                     matrixA, l2_weights, expert_b_base_l2,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m, l2_output,
@@ -2143,7 +2148,7 @@ void mega_moe_fp8_kernel_unified(
                                 gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                          kHTGroupSize, BLOCK_M, kL2TailN, BLOCK_K,
                                          8, kIsInt8, true, kAStagesHT, kRegOptTileKernel,
-                                         kL2DirectScatter, kALdsCap>(
+                                         kL2DirectScatter, kALdsCap, kUseInt8Combine>(
                                     matrixA, l2_weights, expert_b_base_l2,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m, l2_output,
@@ -2164,7 +2169,8 @@ void mega_moe_fp8_kernel_unified(
                             : 0u;
                         gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                  kHTGroupSize, BLOCK_M, BLOCK_N, BLOCK_K,
-                                 kNumMathWarpsL2, kIsInt8, true, kAStagesHT, kRegOptTileKernel, kL2DirectScatter>(
+                                 kNumMathWarpsL2, kIsInt8, true, kAStagesHT, kRegOptTileKernel,
+                                 kL2DirectScatter, kAStagesHT * BLOCK_M * BLOCK_K, kUseInt8Combine>(
                             matrixA, l2_weights, expert_b_base_l2,
                             matrixA_scale, matrixB_scale,
                             0, n_blk, valid_m, l2_output,
@@ -2182,7 +2188,10 @@ void mega_moe_fp8_kernel_unified(
                     const int l2_epi_subtiles =
                         (kUseL2W12X && BLOCK_M == 128 && valid_m <= 64) ? 4 : (BLOCK_M / 16);
                     const int l2_gemm_stage_bars =
-                        (L2_SHAPE_K / BLOCK_K) + (kL2DirectScatter ? (2 * l2_epi_subtiles) : 0);
+                        (L2_SHAPE_K / BLOCK_K) +
+                        (kL2DirectScatter
+                             ? (kUseInt8Combine ? l2_epi_subtiles : (2 * l2_epi_subtiles))
+                             : 0);
                     for (int i = 0; i < l2_gemm_stage_bars; ++i)
                         asm volatile("s_barrier\n\t" ::: "memory");
                 }
@@ -2511,55 +2520,170 @@ void mega_moe_fp8_kernel_unified(
                     : fallback_addr;
             }
 
-            auto issue_loads = [&](uint32_t j_idx, vec4i (&buf)[kNumTopk]) __attribute__((always_inline)) {
-                const uint64_t off = static_cast<uint64_t>(j_idx) * kStepBytes;
+            if constexpr (kUseInt8Combine) {
+                constexpr uint32_t kNumI8Vec4PerLane =
+                    kHidden / (16u * kWarpSizeLocal);  // 5 for 5120
+                constexpr uint32_t kNumCombineGroups = kHidden / 64u;  // 80
+                static_assert(kNumCombineGroups <= 128u,
+                              "INT8 combine supports up to 128 groups (8192 hidden)");
+                constexpr uint64_t kI8StepBytes =
+                    static_cast<uint64_t>(kWarpSizeLocal) * 16ull;  // 1024 B
+                constexpr uint64_t kDstStepBytes =
+                    static_cast<uint64_t>(kWarpSizeLocal) * 32ull;  // 2048 B
+
+                const uint64_t i8_dst_addr0 =
+                    reinterpret_cast<uint64_t>(
+                        y + static_cast<int64_t>(token_idx) * kHidden) +
+                    static_cast<uint64_t>(lane) * 32ull;
+                const uint8_t* fallback_row_base = static_cast<const uint8_t*>(
+                    slices.combine_token_buffer.get_data_buffer(token_idx, fallback_k));
+                const uint64_t fallback_sf_base =
+                    reinterpret_cast<uint64_t>(fallback_row_base) + kHidden;
+                uint64_t src_sf_addr[kNumTopk];
+                float sf_lo[kNumTopk];
+                float sf_hi[kNumTopk];
                 #pragma unroll
                 for (uint32_t k = 0; k < kNumTopk; ++k) {
-                    gload_vec4(src_addr[k] + off, buf[k]);
-                }
-            };
-            auto accum_and_store = [&](uint32_t j_idx, const vec4i (&buf)[kNumTopk]) __attribute__((always_inline)) {
-                float acc[kNumBF16PerUint4] = {};
-                #pragma unroll
-                for (uint32_t k = 0; k < kNumTopk; ++k) {
-                    const float weight = weights[k];
-                    const auto* bf16_vals = reinterpret_cast<const hip_bfloat16*>(&buf[k]);
-                    #pragma unroll
-                    for (uint32_t l = 0; l < kNumBF16PerUint4; ++l) {
-                        acc[l] += weight * static_cast<float>(bf16_vals[l]);
+                    const bool is_valid = ((valid_mask >> k) & 1u) != 0u;
+                    const uint64_t row_base = is_valid
+                        ? reinterpret_cast<uint64_t>(
+                              slices.combine_token_buffer.get_data_buffer(token_idx, k))
+                        : reinterpret_cast<uint64_t>(fallback_row_base);
+                    src_sf_addr[k] = row_base + kHidden;
+                    const float* sfp = reinterpret_cast<const float*>(src_sf_addr[k]);
+                    (void)fallback_sf_base;
+                    asm volatile("global_load_dword %0, %1, off\n\t"
+                                 : "=v"(sf_lo[k])
+                                 : "v"(sfp + lane));
+                    if constexpr (kNumCombineGroups > kWarpSizeLocal) {
+                        if (lane < kNumCombineGroups - kWarpSizeLocal) {
+                            asm volatile("global_load_dword %0, %1, off\n\t"
+                                         : "=v"(sf_hi[k])
+                                         : "v"(sfp + kWarpSizeLocal + lane));
+                        }
                     }
                 }
-                vec4i out;
-                #pragma unroll
-                for (uint32_t l = 0; l < 4; ++l) {
-                    out[l] = static_cast<int32_t>(
-                        pack_bf16x2_ht(acc[l * 2], acc[l * 2 + 1]));
+
+                auto issue_i8_loads = [&](uint32_t j_idx, vec4i (&buf)[kNumTopk]) __attribute__((always_inline)) {
+                    const uint64_t off = static_cast<uint64_t>(j_idx) * kI8StepBytes;
+                    #pragma unroll
+                    for (uint32_t k = 0; k < kNumTopk; ++k) {
+                        gload_vec4(src_addr[k] + off, buf[k]);
+                    }
+                };
+                auto accum_and_store_i8 = [&](uint32_t j_idx, const vec4i (&buf)[kNumTopk]) __attribute__((always_inline)) {
+                    float acc[16] = {};
+                    const uint32_t grp_in_wave = (lane >> 2);  // 0..15 within j_idx's 16 groups
+                    const bool high_bank = ((j_idx * 16u) + grp_in_wave) >= kWarpSizeLocal;
+                    const int src_sf_lane = static_cast<int>(
+                        high_bank ? ((j_idx * 16u + grp_in_wave) - kWarpSizeLocal)
+                                  : (j_idx * 16u + grp_in_wave));
+                    #pragma unroll
+                    for (uint32_t k = 0; k < kNumTopk; ++k) {
+                        const float sf_src = high_bank ? sf_hi[k] : sf_lo[k];
+                        const float sf_g = shfl_sync(sf_src, src_sf_lane);
+                        const float eff_s = weights[k] * sf_g;
+                        #pragma unroll
+                        for (uint32_t w = 0; w < 4; ++w) {
+                            const int32_t word = buf[k][w];
+                            const int32_t q0 = static_cast<int8_t>(word);
+                            const int32_t q1 = static_cast<int8_t>(word >> 8);
+                            const int32_t q2 = static_cast<int8_t>(word >> 16);
+                            const int32_t q3 = word >> 24;
+                            acc[w * 4 + 0] += eff_s * static_cast<float>(q0);
+                            acc[w * 4 + 1] += eff_s * static_cast<float>(q1);
+                            acc[w * 4 + 2] += eff_s * static_cast<float>(q2);
+                            acc[w * 4 + 3] += eff_s * static_cast<float>(q3);
+                        }
+                    }
+                    vec4i out0, out1;
+                    #pragma unroll
+                    for (uint32_t l = 0; l < 4; ++l) {
+                        out0[l] = static_cast<int32_t>(
+                            pack_bf16x2_ht(acc[l * 2], acc[l * 2 + 1]));
+                        out1[l] = static_cast<int32_t>(
+                            pack_bf16x2_ht(acc[8 + l * 2], acc[8 + l * 2 + 1]));
+                    }
+                    const uint64_t out_base =
+                        i8_dst_addr0 + static_cast<uint64_t>(j_idx) * kDstStepBytes;
+                    gstore_nt_vec4(out_base, out0);
+                    gstore_nt_vec4(out_base + 16ull, out1);
+                };
+
+                vec4i buf0[kNumTopk], buf1[kNumTopk];
+                issue_i8_loads(0, buf0);
+
+                uint32_t j = 0;
+                for (; j + 2 < kNumI8Vec4PerLane; j += 2) {
+                    issue_i8_loads(j + 1, buf1);
+                    asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
+                    accum_and_store_i8(j, buf0);
+
+                    issue_i8_loads(j + 2, buf0);
+                    asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
+                    accum_and_store_i8(j + 1, buf1);
                 }
-                gstore_nt_vec4(dst_addr0 + static_cast<uint64_t>(j_idx) * kStepBytes, out);
-            };
-
-            vec4i buf0[kNumTopk], buf1[kNumTopk];
-            issue_loads(0, buf0);
-
-            uint32_t j = 0;
-            for (; j + 2 < kNumUint4PerLane; j += 2) {
-                issue_loads(j + 1, buf1);
-                asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
-                accum_and_store(j, buf0);
-
-                issue_loads(j + 2, buf0);
-                asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
-                accum_and_store(j + 1, buf1);
-            }
-            if (j + 1 < kNumUint4PerLane) {
-                issue_loads(j + 1, buf1);
-                asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
-                accum_and_store(j, buf0);
-                asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
-                accum_and_store(j + 1, buf1);
+                if (j + 1 < kNumI8Vec4PerLane) {
+                    issue_i8_loads(j + 1, buf1);
+                    asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
+                    accum_and_store_i8(j, buf0);
+                    asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
+                    accum_and_store_i8(j + 1, buf1);
+                } else {
+                    asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
+                    accum_and_store_i8(j, buf0);
+                }
             } else {
-                asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
-                accum_and_store(j, buf0);
+                auto issue_loads = [&](uint32_t j_idx, vec4i (&buf)[kNumTopk]) __attribute__((always_inline)) {
+                    const uint64_t off = static_cast<uint64_t>(j_idx) * kStepBytes;
+                    #pragma unroll
+                    for (uint32_t k = 0; k < kNumTopk; ++k) {
+                        gload_vec4(src_addr[k] + off, buf[k]);
+                    }
+                };
+                auto accum_and_store = [&](uint32_t j_idx, const vec4i (&buf)[kNumTopk]) __attribute__((always_inline)) {
+                    float acc[kNumBF16PerUint4] = {};
+                    #pragma unroll
+                    for (uint32_t k = 0; k < kNumTopk; ++k) {
+                        const float weight = weights[k];
+                        const auto* bf16_vals = reinterpret_cast<const hip_bfloat16*>(&buf[k]);
+                        #pragma unroll
+                        for (uint32_t l = 0; l < kNumBF16PerUint4; ++l) {
+                            acc[l] += weight * static_cast<float>(bf16_vals[l]);
+                        }
+                    }
+                    vec4i out;
+                    #pragma unroll
+                    for (uint32_t l = 0; l < 4; ++l) {
+                        out[l] = static_cast<int32_t>(
+                            pack_bf16x2_ht(acc[l * 2], acc[l * 2 + 1]));
+                    }
+                    gstore_nt_vec4(dst_addr0 + static_cast<uint64_t>(j_idx) * kStepBytes, out);
+                };
+
+                vec4i buf0[kNumTopk], buf1[kNumTopk];
+                issue_loads(0, buf0);
+
+                uint32_t j = 0;
+                for (; j + 2 < kNumUint4PerLane; j += 2) {
+                    issue_loads(j + 1, buf1);
+                    asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
+                    accum_and_store(j, buf0);
+
+                    issue_loads(j + 2, buf0);
+                    asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
+                    accum_and_store(j + 1, buf1);
+                }
+                if (j + 1 < kNumUint4PerLane) {
+                    issue_loads(j + 1, buf1);
+                    asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
+                    accum_and_store(j, buf0);
+                    asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
+                    accum_and_store(j + 1, buf1);
+                } else {
+                    asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
+                    accum_and_store(j, buf0);
+                }
             }
         }
     }
