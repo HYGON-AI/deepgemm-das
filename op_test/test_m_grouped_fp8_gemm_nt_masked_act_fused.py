@@ -3,7 +3,7 @@
 
 """Public API correctness and optional timing for gfx938 fused FP8 GEMM.
 
-Example: python op_test/test_m_grouped_fp8_gemm_nt_masked_actop_fused.py --bench
+Example: python op_test/test_m_grouped_fp8_gemm_nt_masked_act_fused.py --bench
 """
 
 import argparse
@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 import deepgemm
 from deepgemm import (
-    m_grouped_fp8_gemm_nt_masked_actop_fused,
+    m_grouped_fp8_gemm_nt_masked_act_fused,
     pack_fp8_weight_pair32_v2,
 )
 
@@ -106,7 +106,7 @@ def run_case(case, args):
                                      device="cuda", dtype=torch.int32)
 
                 def launch():
-                    return m_grouped_fp8_gemm_nt_masked_actop_fused(
+                    return m_grouped_fp8_gemm_nt_masked_act_fused(
                         (a, a_scale), (packed, b_scale), output, mask,
                         max(masks), overlap, signal if overlap else None,
                         config={"MODE": mode}, activation=activation,

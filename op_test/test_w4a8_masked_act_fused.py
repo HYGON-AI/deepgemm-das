@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from deepgemm import m_grouped_w4a8_gemm_nt_masked_actop_fused
+from deepgemm import m_grouped_w4a8_gemm_nt_masked_act_fused
 from deepgemm.group_gemm_weight_pack import pack_w4a8_moe_hipc_weight, pack_w4a8_weight_k_contiguous
 
 def pack_i8_weight_pair32(w):
@@ -20,7 +20,7 @@ def run(a,b,sa,sb,*args):
     if kind not in range(8):
         raise ValueError('unsupported activation type')
     params={'alpha':alpha,'limit':limit} if kind==7 else {'limit':limit} if kind==6 else None
-    return m_grouped_w4a8_gemm_nt_masked_actop_fused(
+    return m_grouped_w4a8_gemm_nt_masked_act_fused(
         (a,sa),(b,sb/16),d,mask,int(mask.max().item()),overlap,signal,
         {'MODE':mode},activation=names[kind],activation_params=params)
 

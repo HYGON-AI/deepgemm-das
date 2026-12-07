@@ -202,7 +202,13 @@ std::tuple<int64_t, int64_t> m_grouped_fp8_gemm_nt_masked_pair32_v2(
     const c10::optional<torch::Tensor>& signal,
     int64_t mode);
 
-std::tuple<int64_t, int64_t> m_grouped_fp8_gemm_nt_masked_actop_fused(
+std::tuple<int64_t, int64_t> m_grouped_fp8_gemm_nt_masked_act_quant_fused(
+    torch::Tensor input, torch::Tensor b_qweight, torch::Tensor a_scale,
+    torch::Tensor b_scale, torch::Tensor masked_m, torch::Tensor workspace,
+    torch::Tensor output, torch::Tensor output_scale, int64_t mode,
+    int64_t activation_type, double alpha, double limit);
+
+std::tuple<int64_t, int64_t> m_grouped_fp8_gemm_nt_masked_act_fused(
     torch::Tensor input,
     torch::Tensor b_qweight,
     torch::Tensor a_scale,
@@ -214,7 +220,13 @@ std::tuple<int64_t, int64_t> m_grouped_fp8_gemm_nt_masked_actop_fused(
     int64_t mode,
     int64_t activation_type, double alpha, double limit);
 
-std::tuple<int64_t, int64_t> m_grouped_int8_gemm_nt_masked_actop_fused(
+std::tuple<int64_t, int64_t> m_grouped_int8_gemm_nt_masked_act_quant_fused(
+    torch::Tensor input, torch::Tensor b_qweight, torch::Tensor a_scale,
+    torch::Tensor b_scale, torch::Tensor masked_m, torch::Tensor workspace,
+    torch::Tensor output, torch::Tensor output_scale, int64_t mode,
+    int64_t activation_type, double alpha, double limit);
+
+std::tuple<int64_t, int64_t> m_grouped_int8_gemm_nt_masked_act_fused(
     torch::Tensor input,
     torch::Tensor b_qweight,
     torch::Tensor a_scale,
@@ -226,7 +238,13 @@ std::tuple<int64_t, int64_t> m_grouped_int8_gemm_nt_masked_actop_fused(
     int64_t mode,
     int64_t activation_type, double alpha, double limit);
 
-std::tuple<int64_t, int64_t> m_grouped_w4a8_gemm_nt_masked_actop_fused(
+std::tuple<int64_t, int64_t> m_grouped_w4a8_gemm_nt_masked_act_quant_fused(
+    torch::Tensor input, torch::Tensor b_qweight, torch::Tensor a_scale,
+    torch::Tensor b_scale, torch::Tensor masked_m, torch::Tensor workspace,
+    torch::Tensor output, torch::Tensor output_scale, int64_t mode,
+    int64_t activation_type, double alpha, double limit);
+
+std::tuple<int64_t, int64_t> m_grouped_w4a8_gemm_nt_masked_act_fused(
     torch::Tensor input,
     torch::Tensor b_qweight,
     torch::Tensor a_scale,

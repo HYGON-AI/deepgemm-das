@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: MIT
 
 #include "activation.inc.cuh"
-// Experimental pair32 v2: matrix A load and lit=0, requires v2 packed B.
+// pair32_v2 layout: matrix_load A to LDS, ds_read_matrix_trans_format A fragments.
+// Standalone GEMM split from bm32_bn256_bk128_swiglu.inc.cuh.
+// Output: BF16 [E,M,N], consecutive columns. K%128=0, N%256=0, K>0.
 // 由 gfx936_gfx938_shared/m_grouped_int8_gemm_nt_masked_pair32/bm128_bn256_bk64.inc.cuh
 // 直接移植为 fp8 版本: 累加器 int32 -> float32, int8 mmac 换 fp8 mmac。
 // 权重打包格式不变 ([E, K/64, N/32, 2, 4, 16, 16], K 粒度 64);
-// 沿用 fp8 masked_pair32 的 enable_overlap/signal 契约。
 
 #include <torch/extension.h>
 
@@ -19,8 +20,46 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <type_traits>
 
-namespace gfx938::actop_fused_bm128 {
+// Scalar B loader recovered from deepgemm commit 4d6b11d.
+
+
+namespace gfx938::act_fused_bm32_detail {
+
+template <typename Packet, typename Resource>
+__device__ __forceinline__ void load_pair32_b_stripes(
+    Packet& packet, const Resource& resource, int first_stripe, int half_stride, int lane_id) {
+    constexpr int pair_bytes = 4 * 16 * 16;
+    const int lane_offset = lane_id * 16;
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int stripe = first_stripe + half * half_stride;
+        asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:0\n"
+                     : "=v"(packet.fragment[half * 2].words)
+                     : "v"(lane_offset), "s"(resource), "s"(stripe) : "memory");
+        asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:%c4\n"
+                     : "=v"(packet.fragment[half * 2 + 1].words)
+                     : "v"(lane_offset), "s"(resource), "s"(stripe), "n"(pair_bytes) : "memory");
+    }
+}
+
+template <typename Packet, typename Resource>
+__device__ __forceinline__ void load_pair32_b_scalar(
+    Packet& packet, const Resource& resource, int stage_id, int size_n,
+    int consumer_id, int col_base, int lane_id) {
+    // Each K64 stripe and N32 band is common to all lanes.
+    constexpr int n32_bytes = 2 * 4 * 16 * 16;
+    const int n32_count = size_n / 32;
+    const int n32_band = col_base / 32 + consumer_id;
+    const int first = (stage_id * 2 * n32_count + n32_band) * n32_bytes;
+    load_pair32_b_stripes(packet, resource, first, n32_count * n32_bytes, lane_id);
+}
+
+}  // namespace gfx938::act_fused_bm32_detail
+
+
+namespace gfx938::act_fused_bm32 {
 
 using int8x8 = int8_t __attribute__((ext_vector_type(8)));
 using int32x4 = int32_t __attribute__((ext_vector_type(4)));
@@ -28,21 +67,22 @@ using uint32x4 = uint32_t __attribute__((ext_vector_type(4)));
 using floatx4 = float __attribute__((ext_vector_type(4)));
 using bf16x8 = uint16_t __attribute__((ext_vector_type(8)));
 
-constexpr int kBlockM = 128;
+constexpr int kBlockM = 32;
+constexpr int kOverlapBatchM = 64;
+static_assert(kOverlapBatchM == 2 * kBlockM);
 constexpr int kBlockN = 256;
 constexpr int kBlockK = 128;
-constexpr int kProducerWaves = 0;
-constexpr int kALoaderWaves = 4;
-constexpr int kConsumerWaves = 8;
+constexpr int kConsumerWaves = kBlockN / 32;
+constexpr int kALoaderWaves = 1;
 constexpr int kWaveSize = 64;
-constexpr int kThreads = (kProducerWaves + kConsumerWaves) * kWaveSize;
+constexpr int kThreads = kConsumerWaves * kWaveSize;
 constexpr int kProducerRows = kBlockM / kALoaderWaves;
 constexpr int kMSubtiles = kBlockM / 16;
 constexpr int kAStageBytes = kBlockM * kBlockK;
 constexpr int kASlabBytes = kProducerRows * kBlockK;
-constexpr int kScaleOffset = 2 * kAStageBytes;
-constexpr int kSharedBytes = kScaleOffset + (kBlockM+kBlockN)*sizeof(float);
-static_assert(kBlockM == 128);
+constexpr int kActivationStages = 2;
+constexpr int kScaleOffset = kActivationStages * kAStageBytes;
+constexpr int kSharedBytes = kScaleOffset + (kBlockM + kBlockN) * sizeof(float);
 
 static_assert(kALoaderWaves <= kConsumerWaves);
 static_assert(kSharedBytes <= 65536);
@@ -64,12 +104,12 @@ struct Params {
     const float* b_scale;
     const int32_t* masked_m;
     uint16_t* output;
-    int32_t* signal;
     int experts;
     int size_m;
-    int size_n;
     int size_k;
-    int m_tiles_per_expert;
+    int size_n;
+    int32_t* signal;
+    int signal_batches_per_expert;
     bool enable_overlap;
     actop::Params activation;
 };
@@ -118,7 +158,6 @@ __device__ __forceinline__ floatx4 mmac_fp8_16x16x32(
 #endif
 }
 
-// The caller owns the resource; both panels and all stages reuse it.
 __device__ __forceinline__ void load_a_stage(
     int8_t* shared, const uint32x4& resource, int producer_id,
     int stage_id, int valid_rows) {
@@ -241,23 +280,10 @@ __device__ __forceinline__ void read_a_half(uint32_t base, Fp8Fragment (&fragmen
 __device__ __forceinline__ void load_b_packet(
     BPacket& packet, const uint32x4& resource, int stage_id,
     int size_n, int consumer_id, int col_base, int lane_id) {
-    constexpr int pair_bytes = 4 * 16 * 16;
-    constexpr int n32_bytes = 2 * pair_bytes;
-    const int n32_count = size_n / 32;
-    const int n32_band = col_base / 32 + consumer_id;
-    const int first = (stage_id * 2 * n32_count + n32_band) * n32_bytes;
-    const int lane_offset = lane_id * 16;
-    #pragma unroll
-    for (int half = 0; half < 2; ++half) {
-        const int stripe = first + half * n32_count * n32_bytes;
-        asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:0\n"
-                     : "=v"(packet.fragment[half * 2].words)
-                     : "v"(lane_offset), "s"(resource), "s"(stripe) : "memory");
-        asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:%c4\n"
-                     : "=v"(packet.fragment[half * 2 + 1].words)
-                     : "v"(lane_offset), "s"(resource), "s"(stripe), "n"(pair_bytes) : "memory");
-    }
+    act_fused_bm32_detail::load_pair32_b_scalar(packet, resource, stage_id, size_n,
+                                    consumer_id, col_base, lane_id);
 }
+
 
 template <int Begin = 0, int End = kMSubtiles>
 __device__ __forceinline__ void accumulate_half(
@@ -307,14 +333,21 @@ __device__ __forceinline__ void consumer_body(
     int col_base, int valid_m, int consumer_id, int lane_id) {
     const int row_in_tile = lane_id & 15;
     const int col_group = lane_id >> 4;
-    const int stage_count = static_cast<uint32_t>(params.size_k) / kBlockK;
+    const int size_k = params.size_k;
+    const int size_n = params.size_n;
+    const int stage_count = static_cast<uint32_t>(size_k) / kBlockK;
     const int valid_rows = min(kBlockM, valid_m - row_base);
     floatx4 accumulators[kMSubtiles][2] = {};
-    Fp8Fragment a_fragments[kMSubtiles];
-    BPacket b_packets[2];
+    constexpr int weight_packets = 3;
+    BPacket b_packets[weight_packets];
     const uint32x4 weight_resource = buffer_resource(
-        params.weights + static_cast<int64_t>(expert) * params.size_n * params.size_k,
-        static_cast<uint32_t>(params.size_n * params.size_k));
+        params.weights + static_cast<int64_t>(expert) * size_n * size_k,
+        static_cast<uint32_t>(size_n * size_k));
+    auto load_weights = [&](BPacket& packet, int stage) {
+        const int weight_column = output_column<Activation>(col_base, consumer_id * 32, size_n);
+        load_b_packet(packet, weight_resource, stage, size_n, 0, weight_column, lane_id);
+    };
+    Fp8Fragment a_fragments[kMSubtiles];
     const uint32_t shared_base = static_cast<uint32_t>(
         reinterpret_cast<uintptr_t>(shared));
     const int64_t a_offset =
@@ -336,41 +369,48 @@ __device__ __forceinline__ void consumer_body(
         }
     };
     load_next_a(0);
-    load_b_packet(b_packets[0], weight_resource, 0, params.size_n,
-                  0, output_column<Activation>(col_base,consumer_id*32,params.size_n), lane_id);
+    load_weights(b_packets[0], 0);
+    if (stage_count > 1)
+        load_weights(b_packets[1], 1);
     wait_global();
     block_barrier();
-    auto stage_cooperative = [&]<int Current>(int stage_id) {
-        constexpr int Next = Current ^ 1;
-        if (stage_id + 1 < stage_count) {
-            load_b_packet(b_packets[Next], weight_resource, stage_id + 1,
-                          params.size_n, 0, output_column<Activation>(col_base,consumer_id*32,params.size_n), lane_id);
-        }
-        read_a_half<Current * kAStageBytes, 0, kActiveM>(shared_base, a_fragments);
-        wait_lds_pending<(kActiveM > 4 ? kActiveM - 4 : 0)>();
-        accumulate_half<0, (kActiveM < 4 ? kActiveM : 4)>(accumulators, a_fragments, b_packets[Current], 0);
-        wait_lds();
-        accumulate_half<4, kActiveM>(accumulators, a_fragments, b_packets[Current], 0);
-        read_a_half<Current * kAStageBytes, 1024, kActiveM>(shared_base, a_fragments);
+    auto stage_cooperative = [&](auto slot, int stage_id) {
+        constexpr int Current = decltype(slot)::value;
+        constexpr int activation_slot = Current % kActivationStages;
+        constexpr int weight_slot = Current % weight_packets;
         if (stage_id + 1 < stage_count) {
             load_next_a(stage_id + 1);
         }
+        read_a_half<activation_slot * kAStageBytes, 0, kActiveM>(shared_base, a_fragments);
         wait_lds_pending<(kActiveM > 4 ? kActiveM - 4 : 0)>();
-        accumulate_half<0, (kActiveM < 4 ? kActiveM : 4)>(accumulators, a_fragments, b_packets[Current], 1);
+        accumulate_half<0, (kActiveM < 4 ? kActiveM : 4)>(accumulators, a_fragments, b_packets[weight_slot], 0);
         wait_lds();
-        accumulate_half<4, kActiveM>(accumulators, a_fragments, b_packets[Current], 1);
+        accumulate_half<4, kActiveM>(accumulators, a_fragments, b_packets[weight_slot], 0);
+        read_a_half<activation_slot * kAStageBytes, 1024, kActiveM>(shared_base, a_fragments);
+        wait_lds_pending<(kActiveM > 4 ? kActiveM - 4 : 0)>();
+        accumulate_half<0, (kActiveM < 4 ? kActiveM : 4)>(accumulators, a_fragments, b_packets[weight_slot], 1);
+        wait_lds();
+        accumulate_half<4, kActiveM>(accumulators, a_fragments, b_packets[weight_slot], 1);
         wait_global();
+        // The next activation tile is ready for the workgroup barrier.
+        // Issue the more distant weight load to overlap the next stage.
+        if (stage_id + 2 < stage_count) {
+            constexpr int future_slot = (weight_slot + 2) % weight_packets;
+            load_weights(b_packets[future_slot], stage_id + 2);
+        }
         block_barrier();
     };
     #pragma unroll 1
-    for (int stage = 0; stage < stage_count; stage += 2) {
-        stage_cooperative.template operator()<0>(stage);
-        if (stage + 1 < stage_count) {
-            stage_cooperative.template operator()<1>(stage + 1);
-        }
+    for (int stage = 0; stage < stage_count; stage += 6) {
+        stage_cooperative(std::integral_constant<int, 0>{}, stage);
+        if (stage + 1 < stage_count) stage_cooperative(std::integral_constant<int, 1>{}, stage + 1);
+        if (stage + 2 < stage_count) stage_cooperative(std::integral_constant<int, 2>{}, stage + 2);
+        if (stage + 3 < stage_count) stage_cooperative(std::integral_constant<int, 3>{}, stage + 3);
+        if (stage + 4 < stage_count) stage_cooperative(std::integral_constant<int, 4>{}, stage + 4);
+        if (stage + 5 < stage_count) stage_cooperative(std::integral_constant<int, 5>{}, stage + 5);
     }
     float* scale_destination = reinterpret_cast<float*>(
-        shared + (Activation::kGated ? kScaleOffset : (stage_count & 1) * kAStageBytes));
+        shared + kScaleOffset);
     const int consumer_thread = consumer_id * kWaveSize + lane_id;
     if (consumer_thread < kBlockM) {
         const int row = row_base + consumer_thread;
@@ -380,13 +420,13 @@ __device__ __forceinline__ void consumer_body(
     }
     if (consumer_thread < kBlockN) {
         scale_destination[kBlockM + consumer_thread] = params.b_scale[
-            static_cast<int64_t>(expert) * params.size_n + output_column<Activation>(col_base,consumer_thread,params.size_n)];
+            static_cast<int64_t>(expert) * size_n + output_column<Activation>(col_base, consumer_thread, size_n)];
     }
     wait_global();
     wait_lds();
     block_barrier();
     const float* scales = reinterpret_cast<const float*>(
-        shared + (Activation::kGated ? kScaleOffset : (stage_count & 1) * kAStageBytes));
+        shared + kScaleOffset);
     const int local_col = consumer_id * 32 + col_group * 8;
     float weight_scales[8];
     #pragma unroll
@@ -451,29 +491,43 @@ __device__ __forceinline__ void consumer_body(
             #pragma unroll
             for (int column = 0; column < 4; ++column) {
                 result[column * 2] = bf16_bits(
-                    accumulators[subtile][0][column] *
-                    row_scale * weight_scales[column * 2]);
+                    accumulators[subtile][0][column] * row_scale * weight_scales[column * 2]);
                 result[column * 2 + 1] = bf16_bits(
-                    accumulators[subtile][1][column] *
-                    row_scale * weight_scales[column * 2 + 1]);
+                    accumulators[subtile][1][column] * row_scale * weight_scales[column * 2 + 1]);
             }
             if constexpr (!Activation::kIdentity) {
                 #pragma unroll
                 for (int c=0;c<8;++c) result[c]=bf16_bits(Activation::apply(from_bf16_bits(result[c]),0.0f,params.activation));
             }
-            const int64_t output_offset =
-                (static_cast<int64_t>(expert) * params.size_m + row_base + local_row) *
-                params.size_n + col_base + local_col;
-            *reinterpret_cast<bf16x8*>(params.output + output_offset) = result;
+            const int64_t output_row = static_cast<int64_t>(expert) * params.size_m + row_base + local_row;
+            const int64_t offset = output_row * size_n + col_base + local_col;
+            *reinterpret_cast<bf16x8*>(params.output + offset) = result;
         }
     }
+
     }
 
 }
 
 template <typename Activation>
+__device__ __forceinline__ void process_tile(
+    const Params& params, int8_t* shared, int expert, int valid_m,
+    int row_base, int col_base, int wave_id, int lane_id) {
+    // Dispatch once per tile, keeping M16 bounds out of the K loop.
+    switch ((min(kBlockM, valid_m - row_base) + 15) / 16) {
+    case 1:
+        consumer_body<Activation, 1>(params, shared, expert, row_base, col_base, valid_m, wave_id, lane_id);
+        break;
+    case 2:
+        consumer_body<Activation, 2>(params, shared, expert, row_base, col_base, valid_m, wave_id, lane_id);
+        break;
+    }
+    block_barrier();
+}
+
+template <typename Activation>
 __global__ __launch_bounds__(kThreads, 1)
-void w8a8_fp8_masked_cooperative_bm128_persistent(Params params) {
+void w8a8_fp8_masked_bm32_bn256_expert_group(Params params) {
     extern __shared__ int8_t shared[];
     const int wave_id = __builtin_hcu_readfirstlane(threadIdx.x / kWaveSize);
     const int lane_id = threadIdx.x & (kWaveSize - 1);
@@ -487,65 +541,23 @@ void w8a8_fp8_masked_cooperative_bm128_persistent(Params params) {
         const int expert_task_end = expert_task_begin + m_tiles * n_tiles;
         while (task_id >= expert_task_begin && task_id < expert_task_end) {
             const int local_task = task_id - expert_task_begin;
-            const int row_base = (local_task / n_tiles) * kBlockM;
+            const int local_m_tile = local_task / n_tiles;
+            const int row_base = local_m_tile * kBlockM;
             const int col_base = (local_task % n_tiles) * kBlockN;
-            if (params.size_k == 0) {
-                const int tile_rows = min(kBlockM, valid_m - row_base);
-                for (int element = threadIdx.x; element < tile_rows * (Activation::kGated ? kBlockN/2 : kBlockN);
-                     element += kThreads) {
-                    const int64_t offset =
-                        (static_cast<int64_t>(expert) * params.size_m + row_base +
-                         element / (Activation::kGated ? kBlockN/2 : kBlockN)) * (params.size_n / (Activation::kGated ? 2 : 1)) + col_base / (Activation::kGated ? 2 : 1) + element % (Activation::kGated ? kBlockN/2 : kBlockN);
-                    params.output[offset] = 0;
-                }
-            } else {
-                // Dispatch once per tile, keeping M16 bounds out of the K loop.
-                switch ((min(kBlockM, valid_m - row_base) + 15) / 16) {
-                case 1:
-                    consumer_body<Activation, 1>(params, shared, expert, row_base, col_base, valid_m, wave_id,
-                                     lane_id);
-                    break;
-                case 2:
-                    consumer_body<Activation, 2>(params, shared, expert, row_base, col_base, valid_m, wave_id,
-                                     lane_id);
-                    break;
-                case 3:
-                    consumer_body<Activation, 3>(params, shared, expert, row_base, col_base, valid_m, wave_id,
-                                     lane_id);
-                    break;
-                case 4:
-                    consumer_body<Activation, 4>(params, shared, expert, row_base, col_base, valid_m, wave_id,
-                                     lane_id);
-                    break;
-                case 5:
-                    consumer_body<Activation, 5>(params, shared, expert, row_base, col_base, valid_m, wave_id,
-                                     lane_id);
-                    break;
-                case 6:
-                    consumer_body<Activation, 6>(params, shared, expert, row_base, col_base, valid_m, wave_id,
-                                     lane_id);
-                    break;
-                case 7:
-                    consumer_body<Activation, 7>(params, shared, expert, row_base, col_base, valid_m, wave_id,
-                                     lane_id);
-                    break;
-                case 8:
-                    consumer_body<Activation, 8>(params, shared, expert, row_base, col_base, valid_m, wave_id,
-                                     lane_id);
-                    break;
-                }
-            }
+            process_tile<Activation>(params, shared, expert, valid_m,
+                         row_base, col_base, wave_id, lane_id);
             if (params.enable_overlap) {
-                // 先以 vmcnt(0) 排空本线程全部 C 写回，再过 barrier,
-                // 保证 thread 0 的信号加一发生在本 (block_m, block_n) tile
-                // 全部写回到达一致性点之后。
                 wait_global();
-            }
-            block_barrier();
-            if (params.enable_overlap && threadIdx.x == 0) {
-                atomicAdd(params.signal +
-                              expert * params.m_tiles_per_expert +
-                              row_base / kBlockM, 1);
+                block_barrier();
+                if (threadIdx.x == 0) {
+                    // One M64 notification combines two M32 tiles. If the final
+                    // batch contains only its first tile, account for the absent
+                    // second tile so every valid batch reaches the same threshold.
+                    const bool missing_second = (local_m_tile % 2 == 0) &&
+                        valid_m - row_base <= kBlockM;
+                    atomicAdd(params.signal + expert * params.signal_batches_per_expert +
+                              local_m_tile / 2, missing_second ? 2 : 1);
+                }
             }
             task_id += gridDim.x;
         }
@@ -556,9 +568,8 @@ void w8a8_fp8_masked_cooperative_bm128_persistent(Params params) {
 template <typename Activation>
 void launch(torch::Tensor inputs, torch::Tensor packed_b,
             torch::Tensor a_scale, torch::Tensor b_scale,
-            torch::Tensor masked_m, bool enable_overlap,
-            torch::Tensor signal, torch::Tensor output, actop::Params activation) {
-    TORCH_CHECK(inputs.is_cuda(), "inputs must be inputs HIP tensor");
+            torch::Tensor masked_m, bool enable_overlap, torch::Tensor signal, torch::Tensor output, actop::Params activation) {
+    TORCH_CHECK(inputs.is_cuda(), "inputs must be a HIP tensor");
     const c10::hip::HIPGuardMasqueradingAsCUDA guard(inputs.device());
     for (const auto& tensor : {inputs, packed_b, a_scale, b_scale, masked_m, output}) {
         TORCH_CHECK(tensor.device() == inputs.device(), "all tensors must share inputs device");
@@ -581,11 +592,11 @@ void launch(torch::Tensor inputs, torch::Tensor packed_b,
     const int64_t size_m = inputs.size(1);
     const int64_t size_k = inputs.size(2);
     const int64_t size_n = output.size(2) * (Activation::kGated ? 2 : 1);
-    TORCH_CHECK(experts <= INT_MAX && size_m <= INT_MAX &&
-                    size_n <= INT_MAX && size_k <= INT_MAX / kBlockM,
+    TORCH_CHECK(size_k > 0, "K must be positive");
+    TORCH_CHECK(size_m <= INT_MAX && size_n <= INT_MAX && size_k <= INT_MAX / kBlockM,
                 "dimensions exceed kernel indexing limits");
     TORCH_CHECK(size_k % kBlockK == 0 && size_n % kBlockN == 0,
-                "K must be divisible by 128 and N by 256");
+                "K must be divisible by ", kBlockK, " and N by ", kBlockN);
     TORCH_CHECK(size_n * size_k <= INT_MAX, "one packed expert exceeds buffer range");
     TORCH_CHECK(output.size(0) == experts && output.size(1) == size_m, "output shape mismatch");
     TORCH_CHECK(packed_b.size(0) == experts && packed_b.size(1) == size_k / 64 &&
@@ -606,15 +617,17 @@ void launch(torch::Tensor inputs, torch::Tensor packed_b,
                 "this cooperative kernel is compiled for gfx938");
     int32_t* signal_ptr = nullptr;
     if (enable_overlap) {
-        TORCH_CHECK(signal.is_cuda() && signal.scalar_type() == at::kInt &&
-                        signal.is_contiguous(),
-                    "signal must be a contiguous CUDA int32 tensor");
-        TORCH_CHECK(signal.numel() >= experts * ((size_m + kBlockM - 1) / kBlockM),
-                    "signal must have at least E * ceil(M/", kBlockM, ") elements");
-        signal_ptr = reinterpret_cast<int32_t*>(signal.data_ptr());
+        TORCH_CHECK(signal.is_cuda() && signal.device() == inputs.device() &&
+                    signal.scalar_type() == at::kInt && signal.is_contiguous(),
+                    "signal must be a contiguous device int32 tensor");
+        TORCH_CHECK(signal.numel() >= experts * ((size_m + kOverlapBatchM - 1) / kOverlapBatchM),
+                    "signal must have at least E * ceil(M/64) elements");
+        signal_ptr = signal.data_ptr<int32_t>();
     }
-    int blocks_per_cu = 2;
-    if (const char* env = std::getenv("W8A8_INT8_MASKED_BLOCKS_PER_CU")) {
+    int blocks_per_cu = 4;
+    const char* env = std::getenv("HCU_STEP5_DEEPGEMM_G1_BLOCKS_PER_CU");
+    if (!env) env = std::getenv("W8A8_INT8_MASKED_BLOCKS_PER_CU");
+    if (env) {
         const int parsed = std::atoi(env);
         if (parsed > 0) {
             blocks_per_cu = parsed;
@@ -634,17 +647,14 @@ void launch(torch::Tensor inputs, torch::Tensor packed_b,
         a_scale.data_ptr<float>(), b_scale.data_ptr<float>(),
         masked_m.data_ptr<int32_t>(),
         reinterpret_cast<uint16_t*>(output.data_ptr()),
-        signal_ptr,
-        static_cast<int>(experts), static_cast<int>(size_m),
-        static_cast<int>(size_n), static_cast<int>(size_k),
-        static_cast<int>((size_m + kBlockM - 1) / kBlockM),
-        enable_overlap, activation};
+        static_cast<int>(experts), static_cast<int>(size_m), static_cast<int>(size_k), static_cast<int>(size_n), signal_ptr,
+        static_cast<int>((size_m + kOverlapBatchM - 1) / kOverlapBatchM), enable_overlap, activation};
     const dim3 grid(grid_blocks);
     const dim3 block(kThreads);
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
-    hipLaunchKernelGGL((w8a8_fp8_masked_cooperative_bm128_persistent<Activation>),
-                       grid, block, (Activation::kGated ? kSharedBytes : 2*kAStageBytes), stream, params);
+    hipLaunchKernelGGL((w8a8_fp8_masked_bm32_bn256_expert_group<Activation>),
+                       grid, block, kSharedBytes, stream, params);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-}  // namespace m_grouped_fp8_gemm_nt_masked_pair32_bm128_bn256_bk128
+}  // namespace gfx938::act_fused_bm32
