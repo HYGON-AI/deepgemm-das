@@ -838,7 +838,7 @@ void run(torch::Tensor a,
     hipGetDeviceProperties_v2(&prop, device);
 
     int blocks_per_cu = 3;
-    if (const char* env = std::getenv("W8A8_INT8_MASKED_BLOCKS_PER_CU")) {
+    if (const char* env = std::getenv("W8A8_MASKED_BLOCKS_PER_CU")) {
         const int parsed = std::atoi(env);
         if (parsed > 0) {
             blocks_per_cu = parsed;
