@@ -1,5 +1,5 @@
 #include "activation.inc.cuh"
-// INT8 pair32 GEMM + activation; optimized buffer-to-LDS A and scalar B offsets.
+// W4A8 HIPC N32 GEMM + activation; optimized buffer-to-LDS A and scalar B offsets.
 // BF16 intermediate rounding matches standalone INT8 GEMM followed by activation.
 // Output: BF16 [E,M,N], consecutive columns. K%128=0, N%256=0, K>0.
 #include <torch/extension.h>
@@ -9,13 +9,14 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
 #include <c10/core/DeviceGuard.h>
+#include <c10/hip/HIPException.h>
 
 #include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <type_traits>
 
-namespace gfx936_gfx938_shared::int8_actop_fused_bm32 {
+namespace gfx936_gfx938_shared::w4a8_act_fused_bm32 {
 
 using int8x8 = int8_t __attribute__((ext_vector_type(8)));
 using int32x4 = int32_t __attribute__((ext_vector_type(4)));
@@ -50,7 +51,7 @@ union Int8Fragment {
 };
 
 struct BPacket {
-    Int8Fragment fragment[4];
+    uint32x4 raw[2];
 };
 
 struct Params {
@@ -67,7 +68,7 @@ struct Params {
     int32_t* signal;
     int signal_batches_per_expert;
     bool enable_overlap;
-    actop::Params activation;
+    w4actop::Params activation;
 };
 
 __device__ __forceinline__ void block_barrier() {
@@ -132,33 +133,49 @@ __device__ __forceinline__ void read_a_half(uint32_t base, Int8Fragment (&fragme
   }
 }
 
-// Lane swizzle and N32/K64 strides are prepared once per tile.
+// int4 -> int8：HIPC layout 里每字节高 nibble 是前 4 个 k，低 nibble 是后 4 个 k。
+// nibble 左移到字节高位后被解释为有符号 int8，等价于 signed(u4) * 16，
+// 因此 host 侧需要把 b_scale 除以 16。
+__device__ __forceinline__ void unpack_w4_fragment(
+    Int8Fragment& fragment, uint32_t first, uint32_t second) {
+  constexpr uint32_t kHighNibble = 0xf0f0f0f0u;
+  fragment.words[0] = static_cast<int32_t>(first & kHighNibble);
+  fragment.words[1] = static_cast<int32_t>((first << 4) & kHighNibble);
+  fragment.words[2] = static_cast<int32_t>(second & kHighNibble);
+  fragment.words[3] = static_cast<int32_t>((second << 4) & kHighNibble);
+}
+
+// 一次解包一个 dwordx4，得到 pair=0/1 两个 fragment。
+__device__ __forceinline__ void unpack_w4_packet(
+    Int8Fragment (&weights)[2], const uint32x4& raw) {
+  unpack_w4_fragment(weights[0], raw[0], raw[1]);
+  unpack_w4_fragment(weights[1], raw[2], raw[3]);
+}
+
+// Precompute lane swizzle once. Each dwordx4 holds both N-parity fragments.
 __device__ __forceinline__ void load_b_packet(
     BPacket& packet, const uint32x4& resource, uint32_t lane_offset,
     uint32_t stage_offset, uint32_t half_stride) {
-#pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    const uint32_t scalar_offset = stage_offset + half * half_stride;
-    asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:0\n"
-                 : "=v"(packet.fragment[half*2].words)
-                 : "v"(lane_offset), "s"(resource), "s"(scalar_offset) : "memory");
-    asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:1024\n"
-                 : "=v"(packet.fragment[half*2+1].words)
-                 : "v"(lane_offset), "s"(resource), "s"(scalar_offset) : "memory");
-  }
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const uint32_t stripe = stage_offset + half * half_stride;
+        asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:0\n"
+            : "=v"(packet.raw[half])
+            : "v"(lane_offset), "s"(resource), "s"(stripe) : "memory");
+    }
 }
 
 template <int Begin = 0, int End = kMSubtiles>
 __device__ __forceinline__ void accumulate_half(
     int32x4 (&accumulators)[kMSubtiles][2],
     const Int8Fragment (&a_fragments)[kMSubtiles],
-    const BPacket& packet, int half) {
+    const Int8Fragment (&weights)[2]) {
     #pragma unroll
     for (int subtile = Begin; subtile < End; ++subtile) {
         {
             #pragma unroll
             for (int pair = 0; pair < 2; ++pair) {
-                const Int8Fragment& weight = packet.fragment[half * 2 + pair];
+                const Int8Fragment& weight = weights[pair];
                 accumulators[subtile][pair] = __builtin_hcu_mmac_i32_16x16x32_i8(
                     a_fragments[subtile].i8[0], weight.i8[0],
                     accumulators[subtile][pair]);
@@ -203,13 +220,15 @@ __device__ __forceinline__ void consumer_body(
     int32x4 accumulators[kMSubtiles][2] = {};
     constexpr int weight_packets = 3;
     BPacket b_packets[weight_packets];
+    Int8Fragment unpacked_weights[2];
     const uint32x4 weight_resource = buffer_resource(
-        params.weights + static_cast<int64_t>(expert) * size_n * size_k,
-        static_cast<uint32_t>(size_n * size_k));
-    const uint32_t b_lane_offset = static_cast<uint32_t>(lane_id) * 16u;
+        params.weights + static_cast<int64_t>(expert) * size_n * (size_k / 2),
+        static_cast<uint32_t>(size_n * (size_k / 2)));
+    const uint32_t b_lane_offset = static_cast<uint32_t>(
+        ((lane_id >> 4) * 32 + 8 * ((lane_id & 15) >> 2) + 2 * (lane_id & 3)) * 8);
     const uint32_t b_tile_offset = static_cast<uint32_t>(__builtin_hcu_readfirstlane(
-        output_column<Activation>(col_base, consumer_id * 32, size_n))) * 64u;
-    const uint32_t b_half_stride = static_cast<uint32_t>(__builtin_hcu_readfirstlane(size_n)) * 64u;
+        output_column<Activation>(col_base, consumer_id * 32, size_n))) * 32u;
+    const uint32_t b_half_stride = static_cast<uint32_t>(__builtin_hcu_readfirstlane(size_n)) * 32u;
     auto load_weights = [&](BPacket& packet, int stage) {
         load_b_packet(packet, weight_resource, b_lane_offset,
             b_tile_offset + static_cast<uint32_t>(stage) * (2u * b_half_stride), b_half_stride);
@@ -249,15 +268,17 @@ __device__ __forceinline__ void consumer_body(
             load_next_a(stage_id + 1);
         }
         read_a_half<activation_slot * kAStageBytes, kActiveM>(a_base_first, a_fragments);
+        unpack_w4_packet(unpacked_weights, b_packets[weight_slot].raw[0]);
         wait_lds_pending<(kActiveM > 4 ? kActiveM - 4 : 0)>();
-        accumulate_half<0, (kActiveM < 4 ? kActiveM : 4)>(accumulators, a_fragments, b_packets[weight_slot], 0);
+        accumulate_half<0, (kActiveM < 4 ? kActiveM : 4)>(accumulators, a_fragments, unpacked_weights);
         wait_lds();
-        accumulate_half<4, kActiveM>(accumulators, a_fragments, b_packets[weight_slot], 0);
+        accumulate_half<4, kActiveM>(accumulators, a_fragments, unpacked_weights);
         read_a_half<activation_slot * kAStageBytes, kActiveM>(a_base_second, a_fragments);
+        unpack_w4_packet(unpacked_weights, b_packets[weight_slot].raw[1]);
         wait_lds_pending<(kActiveM > 4 ? kActiveM - 4 : 0)>();
-        accumulate_half<0, (kActiveM < 4 ? kActiveM : 4)>(accumulators, a_fragments, b_packets[weight_slot], 1);
+        accumulate_half<0, (kActiveM < 4 ? kActiveM : 4)>(accumulators, a_fragments, unpacked_weights);
         wait_lds();
-        accumulate_half<4, kActiveM>(accumulators, a_fragments, b_packets[weight_slot], 1);
+        accumulate_half<4, kActiveM>(accumulators, a_fragments, unpacked_weights);
         wait_global();
         // The next activation tile is ready for the workgroup barrier.
         // Issue the more distant weight load to overlap the next stage.
@@ -394,7 +415,7 @@ __device__ __forceinline__ void process_tile(
 
 template <typename Activation>
 __global__ __launch_bounds__(kThreads, 1)
-void w8a8_int8_actop_masked_bm32_bn256_expert_group(Params params) {
+void w4a8_int8_actop_masked_bm32_bn256_expert_group(Params params) {
     extern __shared__ int8_t shared[];
     const int wave_id = __builtin_hcu_readfirstlane(threadIdx.x / kWaveSize);
     const int lane_id = threadIdx.x & (kWaveSize - 1);
@@ -435,7 +456,7 @@ void w8a8_int8_actop_masked_bm32_bn256_expert_group(Params params) {
 template <typename Activation>
 void launch(torch::Tensor inputs, torch::Tensor packed_b,
             torch::Tensor a_scale, torch::Tensor b_scale,
-            torch::Tensor masked_m, bool enable_overlap, torch::Tensor signal, torch::Tensor output, actop::Params activation) {
+            torch::Tensor masked_m, bool enable_overlap, torch::Tensor signal, torch::Tensor output, w4actop::Params activation) {
     TORCH_CHECK(inputs.is_cuda(), "inputs must be a HIP tensor");
     const c10::hip::HIPGuardMasqueradingAsCUDA guard(inputs.device());
     for (const auto& tensor : {inputs, packed_b, a_scale, b_scale, masked_m, output}) {
@@ -450,7 +471,7 @@ void launch(torch::Tensor inputs, torch::Tensor packed_b,
     TORCH_CHECK(masked_m.scalar_type() == at::kInt, "masked_m must be int32");
     TORCH_CHECK(output.scalar_type() == at::kBFloat16, "output must be bfloat16");
     TORCH_CHECK(inputs.dim() == 3, "inputs must be [E,M,K]");
-    TORCH_CHECK(packed_b.dim() == 7, "packed_b must be [E,K/64,N/32,2,4,16,16]");
+    TORCH_CHECK(packed_b.dim() == 3, "packed_b must be HIPC int4 bytes [E,N,K/2]");
     TORCH_CHECK(a_scale.dim() == 2 || (a_scale.dim() == 3 && a_scale.size(-1) == 1), "a_scale must be [E,M] or [E,M,1]");
     TORCH_CHECK(b_scale.dim() == 2 || (b_scale.dim() == 3 && b_scale.size(-1) == 1), "b_scale must be [E,N] or [E,N,1]");
     TORCH_CHECK(output.dim() == 3, "output must be [E,M,N]");
@@ -466,10 +487,8 @@ void launch(torch::Tensor inputs, torch::Tensor packed_b,
                 "K must be divisible by ", kBlockK, " and N by ", kBlockN);
     TORCH_CHECK(size_n * size_k <= INT_MAX, "one packed expert exceeds buffer range");
     TORCH_CHECK(output.size(0) == experts && output.size(1) == size_m, "output shape mismatch");
-    TORCH_CHECK(packed_b.size(0) == experts && packed_b.size(1) == size_k / 64 &&
-                    packed_b.size(2) == static_cast<uint32_t>(size_n) / 32 && packed_b.size(3) == 2 &&
-                    packed_b.size(4) == 4 && packed_b.size(5) == 16 &&
-                    packed_b.size(6) == 16, "packed_b shape mismatch");
+    TORCH_CHECK(packed_b.size(0) == experts && packed_b.size(1) == size_n &&
+                packed_b.size(2) == size_k / 2, "packed_b shape mismatch");
     TORCH_CHECK(a_scale.size(0) == experts && a_scale.size(1) == size_m &&
                     b_scale.size(0) == experts && b_scale.size(1) == size_n &&
                     masked_m.numel() == experts, "scale or mask shape mismatch");
@@ -520,9 +539,9 @@ void launch(torch::Tensor inputs, torch::Tensor packed_b,
     const dim3 grid(grid_blocks);
     const dim3 block(kThreads);
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
-    hipLaunchKernelGGL((w8a8_int8_actop_masked_bm32_bn256_expert_group<Activation>),
+    hipLaunchKernelGGL((w4a8_int8_actop_masked_bm32_bn256_expert_group<Activation>),
                        grid, block, kSharedBytes, stream, params);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    C10_HIP_CHECK(hipGetLastError());
 }
 
-}  // namespace gfx936_gfx938_shared::int8_actop_fused_bm32
+}  // namespace gfx936_gfx938_shared::w4a8_act_fused_bm32

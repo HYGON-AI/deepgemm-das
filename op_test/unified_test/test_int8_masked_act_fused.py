@@ -17,7 +17,7 @@ if extension_dir:
 else:
     from deepgemm import op
     from deepgemm.group_gemm_weight_pack import pack_i8_weight_pair32
-    run = op.m_grouped_int8_gemm_nt_masked_actop_fused
+    run = op.m_grouped_int8_gemm_nt_masked_act_fused
 
 
 def reference(x, kind, alpha, limit):
@@ -80,9 +80,9 @@ def main():
         source = Path(__file__).resolve().parents[2]/'deepgemm/m_group_gemm_nt_masked.py'
         tree = ast.parse(source.read_text())
         node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and
-                    n.name == 'm_grouped_int8_gemm_nt_masked_actop_fused')
+                    n.name == 'm_grouped_int8_gemm_nt_masked_act_fused')
         scope = dict(torch=torch, Optional=Optional, Dict=Dict, Any=Any,
-                     op=types.SimpleNamespace(m_grouped_int8_gemm_nt_masked_actop_fused=run))
+                     op=types.SimpleNamespace(m_grouped_int8_gemm_nt_masked_act_fused=run))
         exec(compile(ast.Module(body=[node],type_ignores=[]),str(source),'exec'),scope)
         api = scope[node.name]
         a=torch.ones((1,1,128),device='cuda',dtype=torch.int8)
