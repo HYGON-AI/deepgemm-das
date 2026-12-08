@@ -2,7 +2,7 @@
 
 ## 简介
 
-DeepGEMM 是面向 HCU 的通用矩阵乘法与 MoE 算子库，提供 FP8、INT8、BF16、W4A8 等计算路径，以及 MQA logits、分页 Attention、mHC 和融合 MegaMoE 接口。
+DeepGEMM 是面向 HCU 的高效矩阵乘法库，支持多种数据类型的 GEMM 和 MoE 分组计算。
 
 ## 上游归属
 
@@ -13,8 +13,6 @@ DeepGEMM 是面向 HCU 的通用矩阵乘法与 MoE 算子库，提供 FP8、INT
 - 初始公开版登记的上游 Commit：`559d79fb6994a58b8a15b4b93bf13ccc16edf247`
 - 上游许可证：MIT
 - Modified by Hygon Information Technology Co., Ltd.
-
-上述 Commit 为初始公开版的上游基线；后续引入的组件和接口参考版本分别见 [第三方与来源说明](THIRD_PARTY_NOTICES.md)。
 
 ## 安装
 
@@ -54,7 +52,7 @@ MegaMoE fabric 通信需要 DTK 26.10+；旧 DTK 下的 HIP IPC 路径和构建�
 - `tf32_hc_prenorm_gemm`：TF32 GEMM 与平方和计算接口。
 - `w8a16_linear`：W8A16 linear 接口。
 
-### MQA 与分页 Attention
+### 非分页与分页 MQA logits
 
 - `mqa_logits`：窗口内的 query-key 分数计算，包含 BF16、INT8、FP8 和 BF16/FP4 路径，支持 Tensor 完整输出与 tuple 压缩输出。
 - `paged_mqa_logits`：分页 KV cache 的 logits 接口。
@@ -76,7 +74,7 @@ python3 -m pytest -q op_test/test_mqa_logits.py
 
 ## 差异
 
-本仓库提供 HCU 平台上的 GEMM、量化权重重排、Attention 与融合 MoE 适配。架构、dtype、对齐要求和权重布局按接口与实现路径区分，见上述算子说明及 API 文档。
+本仓库提供 HCU 平台上的 GEMM、量化权重重排、MQA logits 与融合 MoE 适配。架构、dtype、对齐要求和权重布局按接口与实现路径区分，见上述算子说明及 API 文档。
 
 ## 调试
 
