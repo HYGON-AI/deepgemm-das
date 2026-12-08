@@ -100,6 +100,8 @@ Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 Modified by Hygon Information Technology Co., Ltd.
 
+海光独立开发的新增代码与原创修改采用 MIT License；已有上游或第三方代码的版权和许可证声明继续适用。各文件已有的独立许可证声明不因本说明而变更。
+
 ## Third-Party
 
 依赖、第三方代码、版权声明及来源核对状态见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

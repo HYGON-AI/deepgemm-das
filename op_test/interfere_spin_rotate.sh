@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 # GPU interference generator for MegaMoE stress runs (hang_debug_plan.md 5.1).
 #
 # Rotates spin_occupier across all GPUs: occupy 15s, idle 15s, next device.

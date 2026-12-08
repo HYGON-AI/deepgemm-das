@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #include "paged_mqa_logits/paged_mqa_logits_prefill.h"
 #include "paged_mqa_logits_prefill_fp8_impl.hpp"

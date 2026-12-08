@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // BM=64 W4A8 fused kernel. Every CTA pulls, then every CTA does L1, then L2.

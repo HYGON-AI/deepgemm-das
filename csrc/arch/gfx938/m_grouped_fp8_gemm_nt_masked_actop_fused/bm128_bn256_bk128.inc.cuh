@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 #include "activation.inc.cuh"
 // Experimental pair32 v2: matrix A load and lit=0, requires v2 packed B.
 // 由 gfx936_gfx938_shared/m_grouped_int8_gemm_nt_masked_pair32/bm128_bn256_bk64.inc.cuh

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // Included inside hipc_w4a8 after w4a8_intrinsics.h. Opt-in BM64/4-wave

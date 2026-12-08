@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Communication regression without DeepEP or a second fused-kernel oracle.
 
 Sparse W4 weights select input feature 0 in both linears. All SwiGLU

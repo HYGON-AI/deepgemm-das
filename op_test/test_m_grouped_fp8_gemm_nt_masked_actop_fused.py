@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Public API correctness and optional timing for gfx938 fused FP8 GEMM.
 
 Example: python op_test/test_m_grouped_fp8_gemm_nt_masked_actop_fused.py --bench

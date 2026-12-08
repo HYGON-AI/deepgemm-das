@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // INT8 twin of mega_moe_preprocess: bf16 -> INT8 per-token quant + topk copy.

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 #include "arch_dispatch.h"
 
 #include "asm_m_grouped_w8a8_gemm_nt_contiguous.h"

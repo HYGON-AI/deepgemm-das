@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // BF16 Tensor adapter mqa_logits_bf16 for dense and compact output: shared
 // tensor validation, then the output mode chosen by max_seqlen_k. Allocates the
 // output, packs MqaBf16Params and launches the 32 x 256 kernel on the current stream.

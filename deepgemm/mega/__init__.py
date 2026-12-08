@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 import os
 
 # W4A8 host reads these with std::getenv on every launch, so the Python-side

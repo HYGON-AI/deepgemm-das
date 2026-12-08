@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 // fp8_gemm_hipc.h — public API for the warp-specialized producer-consumer
 // fp8_e4m3 GEMM in fp8_gemm_hipc.cu (BM128/BN256 WASP pipeline).
 //

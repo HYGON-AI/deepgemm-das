@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // Dispatch non-paged MQA to the dtype-specific Tensor adapters.
 #include "mqa_logits/dispatch.h"
 #include "mqa_logits/common/backend.hpp"

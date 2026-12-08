@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 #include "mqa_logits/common/backend.hpp"
 #include "mqa_logits/common/dispatch_config.hpp"

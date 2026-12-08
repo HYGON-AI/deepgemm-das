@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Eager-only lifetime management for the opt-in W4A8_HANG_FIX=1 entry.
 
 Set the variable on every rank before constructing SymmBuffer. This path uses

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Official DeepGEMM MQA cases adapted to the Hygon backend.
 
 Upstream: https://github.com/deepseek-ai/DeepGEMM/blob/main/tests/test_attention.py

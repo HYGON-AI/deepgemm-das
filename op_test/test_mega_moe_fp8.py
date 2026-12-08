@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Test script for HCU gfx938 MegaMoE FP8 W8A8.
 
 Test structure is fully aligned with mega-moe/V2/tests/test_mega_moe12.py:

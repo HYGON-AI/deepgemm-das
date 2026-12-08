@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 // Runtime GPU architecture detection for the operator dispatchers in
 // csrc/arch/wrapper.  Every shared operator file switches on the architecture
 // of the current device and forwards to the implementation namespace of the

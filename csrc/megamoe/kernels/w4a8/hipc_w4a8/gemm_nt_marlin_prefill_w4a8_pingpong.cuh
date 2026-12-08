@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // KA-W4A8-GEMM-PINGPONG: A LDS 乒乓双缓冲版的 HIPC 计算体。只由

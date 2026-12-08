@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 // int8 variant of m_grouped_fp8_gemm_nt_contiguous_wasp_pair32/bm256_bn256_nloop4.inc.cuh
 // Identical logic (producer/consumer wasp split, pair32 B payload layout, 2-stage
 // A pipeline, per-M-row / per-N-col scale dequant); only the mmac instruction and

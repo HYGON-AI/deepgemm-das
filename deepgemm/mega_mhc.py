@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """DeepGEMM ``mega_mhc`` 算子的 Python 包装。
 
 保留官方 DeepGEMM 的参数、可选输出以及返回 ``None`` 的行为；另提供显式 Fn 预打包扩展

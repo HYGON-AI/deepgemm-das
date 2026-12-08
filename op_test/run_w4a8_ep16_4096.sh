@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 # 16 ranks x 16 experts/rank, topk=8, hidden=6144, intermediate=2048.
 # 4096 tokens per rank, full DeepEP golden path (CHECK_RST=1) + fused W4A8.
 #

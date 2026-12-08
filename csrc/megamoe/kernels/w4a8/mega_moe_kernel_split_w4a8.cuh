@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // W4A8 twin of mega_moe_kernel_split.cuh. Original FP8 split kernel is unchanged.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Non-paged MQA with Tensor inputs for dense output and tuples for compact output."""
 from typing import Optional, Tuple, overload
 

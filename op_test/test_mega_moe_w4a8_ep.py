@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """W4A8 MegaMoE e2e: SGLang-aligned DeepEP + DeepGEMM HIPC golden.
 
 Golden matches the HCU W4A8 HIPC branches in sglang-das/layers/moe/ep_moe:

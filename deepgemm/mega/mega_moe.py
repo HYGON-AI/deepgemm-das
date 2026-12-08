@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Python interface for HCU gfx938 MegaMoE (FP8 W8A8).
 
 This module provides:

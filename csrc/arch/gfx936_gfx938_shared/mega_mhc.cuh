@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 // mega_mhc 的 gfx936/gfx938 共用实现。
 // Python 接口在 deepgemm/mega_mhc.py；host 契约和 workspace 在 mega_mhc_dispatch.cu。
 // 本文件集中保存转换、投影、epilogue 与发射逻辑；入口在 mega_mhc.cu，MMAC 的

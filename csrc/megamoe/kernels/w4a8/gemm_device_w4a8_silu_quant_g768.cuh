@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // BM=64 W4 L1 epilogue with ONE INT8 quant scale per grouped N tiles.

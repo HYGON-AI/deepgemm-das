@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 # Guide-style random occupancy, scoped to this daemon's own child process.
 set -euo pipefail
 cd "$(dirname "$0")/.."

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Aggregate the per-rank send-side routing stats into true receive counts.
 
 With ``DG_MEGA_CFG_LOG=1 DG_MEGA_CFG_RECV_STATS=1`` every rank appends one line

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #define M_GROUP_GEMM_NT_CONTIGUOUS_PYBIND \
     m.def("m_grouped_w8a8_gemm_nt_nopad_contiguous", &deepgemm::dispatch::m_grouped_w8a8_gemm_nt_nopad_contiguous, "m_grouped_w8a8_gemm_nt_nopad_contiguous", \

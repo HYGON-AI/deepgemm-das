@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // BM128 x BN512 x BK64, 512 threads. Select 16/32/64/128 rows per CTA.

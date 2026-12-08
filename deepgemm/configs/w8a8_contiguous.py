@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """JSON-based selection for gfx938 contiguous pair32_v2 FP8 kernels."""
 import json
 import os

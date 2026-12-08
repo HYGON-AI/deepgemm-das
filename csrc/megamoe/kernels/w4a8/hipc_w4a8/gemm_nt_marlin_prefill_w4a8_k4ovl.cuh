@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // KA-W4A8-GEMM-K4OVL: 以 K4 为起点。B 的流水不变，不做跨组预取。

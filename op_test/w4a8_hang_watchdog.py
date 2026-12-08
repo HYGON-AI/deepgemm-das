@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """W4A8 hang snapshots. DG_HANG_WATCHDOG_S=<positive seconds> enables dumps.
 
 DG_WATCHDOG_DIR selects the output directory (default: log/hang_watchdog).

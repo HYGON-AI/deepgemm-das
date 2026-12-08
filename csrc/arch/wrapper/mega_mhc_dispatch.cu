@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 // mega_mhc 的 host 入口：输入契约检查、workspace 与 split 选择。
 // 这里只放 host 代码；device 侧的实现体在
 // csrc/arch/gfx936_gfx938_shared/mega_mhc.cuh，由各架构 kernel 库导出

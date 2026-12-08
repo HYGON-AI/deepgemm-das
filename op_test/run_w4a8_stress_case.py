@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Run one configuration with a bounded watchdog and preserve every attempt.
 
 Exit codes: 0=PASS, 10=PASS after a recorded timeout, 124=all attempts timed

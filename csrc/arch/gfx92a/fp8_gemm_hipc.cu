@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 // FP8_e4m3 -> BF16 GEMM on gfx92a, warp-specialized producer-consumer.
 //
 // Block tile:  128M x 256N x 128K

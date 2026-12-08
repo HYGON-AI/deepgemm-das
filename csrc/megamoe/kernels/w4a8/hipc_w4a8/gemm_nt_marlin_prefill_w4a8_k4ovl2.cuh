@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // KA-W4A8-GEMM-K4OVL2: 以 K4OVL 为起点，两处改动。

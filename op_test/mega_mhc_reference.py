@@ -1,3 +1,6 @@
+# Copyright (c) 2024 DeepSeek.
+# SPDX-License-Identifier: MIT
+
 """DeepGEMM mega_mhc 算子的独立 Torch 参考。
 
 数学与输入输出契约来源：deepseek-ai/DeepGEMM。

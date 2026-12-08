@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 #include <torch/extension.h>
 
 #include "bm64_bn256_bk128.inc.cuh"

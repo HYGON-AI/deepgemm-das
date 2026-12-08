@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Summarize completed stress rounds; performance uses only clean random routing.
 
 The performance table aggregates per-round rank0 statistics, not pooled

@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Test script for HCU gfx938 MegaMoE W4A8 (V4.1, BM=64 fused).
 
 Scope of this port: BM=64 fused, two instantiated shapes:

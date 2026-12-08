@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Exercise MegaMoE with signed INT8 activations and weights.
 
 Build a wheel with DG_MEGA_BUILD_INT8=1. The positional token count is per

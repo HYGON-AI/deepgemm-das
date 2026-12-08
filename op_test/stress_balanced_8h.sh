@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 # MegaMoE 8-hour random stress loop: balanced + imbalanced tokens, 3 shapes.
 #
 # Each round picks a RANDOM shape (default / V4 / V4.1) and then, with ~50%

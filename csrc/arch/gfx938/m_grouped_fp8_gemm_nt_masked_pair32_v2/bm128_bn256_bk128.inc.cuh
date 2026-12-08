@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 // Experimental pair32 v2: matrix A load and lit=0, requires v2 packed B.
 // 由 gfx936_gfx938_shared/m_grouped_int8_gemm_nt_masked_pair32/bm128_bn256_bk64.inc.cuh
 // 直接移植为 fp8 版本: 累加器 int32 -> float32, int8 mmac 换 fp8 mmac。

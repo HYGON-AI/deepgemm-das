@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 // Stable BM128 implementation from 793351e2cd04974734605ab44965eeaee9638dec; MODE 1003.
 // 由 gfx936_gfx938_shared/m_grouped_int8_gemm_nt_masked_pair32/bm128_bn256_bk64.inc.cuh
 // 直接移植为 fp8 版本: 累加器 int32 -> float32, int8 mmac 换 fp8 mmac。

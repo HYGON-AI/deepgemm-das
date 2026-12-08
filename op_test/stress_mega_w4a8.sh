@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 # Run full W4A8 matrix rounds for approximately HOURS, finishing the last round.
 # Example: bash op_test/stress_mega_w4a8.sh 8 /path/to/session
 set -euo pipefail

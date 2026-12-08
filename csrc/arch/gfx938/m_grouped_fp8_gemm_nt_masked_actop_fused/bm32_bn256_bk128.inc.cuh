@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 #include "activation.inc.cuh"
 // pair32_v2 layout: matrix_load A to LDS, ds_read_matrix_trans_format A fragments.
 // Standalone GEMM split from bm32_bn256_bk128_swiglu.inc.cuh.

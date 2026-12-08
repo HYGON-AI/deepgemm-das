@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // BM=64 W4 oneshot: L1 GEMM, then SiLU and group INT8 quant on C_reg.

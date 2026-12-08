@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
 // SPDX-License-Identifier: Apache-2.0
 // W8A16 linear binding/launcher. Kernel implementations live in
 // csrc/include/moe_marlin/w8a16_linear_kernels.h.

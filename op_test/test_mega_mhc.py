@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """mega_mhc 的独立参考、数值与行为测试。"""
 
 from __future__ import annotations

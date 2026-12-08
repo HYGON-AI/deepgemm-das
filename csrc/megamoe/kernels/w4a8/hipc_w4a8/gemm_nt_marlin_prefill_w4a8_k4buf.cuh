@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // KA-W4A8-GEMM-K4BUF: 一次把 4 个 kloop 的 A 装进 LDS，组内不再为 A 做 s_barrier。

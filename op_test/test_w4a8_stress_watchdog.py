@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """CPU process-control tests; induced sleeps are not GPU hang observations."""
 import json
 import contextlib

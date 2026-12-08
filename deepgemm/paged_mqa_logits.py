@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Dense and sparse paged MQA logits on gfx936/gfx938."""
 

@@ -2,6 +2,14 @@
 
 本文件记录当前源码、随附二进制与依赖的可核实信息。各文件已有的版权及许可证声明保持有效；未核实的来源和版本明确列出，不能视为已经完成来源审核。
 
+## 海光原创贡献
+
+Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+海光独立开发的新增代码与原创修改采用 MIT License，许可证全文见 [LICENSE](LICENSE)。本次补充文件头的公司原创源码使用 `SPDX-License-Identifier: MIT` 标识；已有独立许可证与上游、第三方版权声明继续适用，不统一改写为 MIT。
+
+`lightop`、`aiter-das` 为海光维护的仓库；引用公司其他仓库时，仍以具体文件和所用版本的许可证声明为准。[aiter-das](https://github.com/HYGON-AI/aiter-das) 的海光原创贡献同样采用 MIT，既有上游及第三方代码保留各自授权。
+
 ## 上游 DeepGEMM
 
 - 仓库：<https://github.com/deepseek-ai/DeepGEMM.git>

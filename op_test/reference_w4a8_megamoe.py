@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Reference dump for the W4A8 MegaMoE port: runs the **mega-moe** build.
 
 Used only to prove the port is bit-exact. Both this script and

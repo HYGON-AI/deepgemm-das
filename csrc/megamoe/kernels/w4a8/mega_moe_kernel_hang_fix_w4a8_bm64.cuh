@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // Opt-in BM64 entry for W4A8_HANG_FIX=1. The default entry stays in

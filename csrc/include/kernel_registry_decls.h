@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
 // SPDX-License-Identifier: MIT
 // Cross-library kernel symbol declarations for the split build
 // (1 main library + per-arch kernel libraries gfx92a / gfx936 / gfx938).

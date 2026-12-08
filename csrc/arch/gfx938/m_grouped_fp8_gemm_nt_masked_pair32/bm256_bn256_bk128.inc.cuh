@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 // 由 gfx936_gfx938_shared/m_grouped_int8_gemm_nt_masked_pair32/bm256_bn128_bk64.inc.cuh
 // 直接移植为 fp8 版本: 累加器 int32 -> float32, int8 mmac 换 fp8 mmac。
 // 权重打包格式不变 ([E, K/64, N/32, 2, 4, 16, 16], K 粒度 64);

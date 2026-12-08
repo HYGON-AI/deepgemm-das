@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 // Host launcher + torch bindings for HCU MegaMoE W4A8.
 //
 // 与 W8A8 的 csrc/megamoe/mega_moe.cu 并列，互不引用：

@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Tune gfx938 contiguous pair32_v2 persistent FP8 kernels."""
 import argparse
 import csv
