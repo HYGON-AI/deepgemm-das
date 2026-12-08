@@ -384,15 +384,12 @@ def marlin_fp8_masked_weight(
 - `arch`：默认 `None`，内部使用当前 GPU 架构；一般不需要显式传入。
 - 返回值：重排后的 `weight`，作为 GEMM 的 `b[0]` 传入。
 
-### m_grouped_fp8_gemm_nt_masked_act_fused
-
-推荐使用 `m_grouped_{fp8,int8,w4a8}_gemm_nt_masked_act_fused`。Python 保留
-原 `m_grouped_{fp8,int8,w4a8}_gemm_nt_masked_actop_fused` 名称作为同一函数的兼容别名。
+### m_grouped_fp8_gemm_nt_masked_actop_fused
 
 在 pair32_v2 FP8 masked GEMM 上融合激活。权重使用 `pack_fp8_weight_pair32_v2` 打包；仅支持 gfx938。
 
 ```python
-batch_m, threshold = deepgemm.m_grouped_fp8_gemm_nt_masked_act_fused(
+batch_m, threshold = deepgemm.m_grouped_fp8_gemm_nt_masked_actop_fused(
     a, b, d, masked_m, expected_m_per_group,
     enable_overlap=False, signal=None, config={"MODE": 1001},
     activation="swiglustep", activation_params={"limit": 7.0},
@@ -452,7 +449,7 @@ def m_grouped_fp8_gemm_nt_masked(
 - signal 需要传入全 0 数组，shape = `size_e × ceil_div(size_m, 64)`
 - `m_grouped_fp8_gemm_nt_masked`返回值为`(batch_m, threshold)`, `batch_m`等于`64`或`128`
 - 当grouped_gemm完成第`e`个专家的第`m`个`batch_m`计算写回时，`signal`的第`e*ceil_div(size_m/batch_m)+m`的值会等于`threshold`，表示数据已准备完成。
-- 已支持overlap特性算子：`m_grouped_fp8_gemm_nt_masked`，`m_grouped_w4a8_gemm_nt_masked_hipc`，`m_grouped_fp8_gemm_nt_masked_act_fused`
+- 已支持overlap特性算子：`m_grouped_fp8_gemm_nt_masked`，`m_grouped_w4a8_gemm_nt_masked_hipc`，`m_grouped_fp8_gemm_nt_masked_actop_fused`
 
 ## 其余算子
 
@@ -855,35 +852,3 @@ FP4 编译单元沿用公共的 `-mllvm -support-768-vgprs=true` 编译参数。
 AICC=/opt/dtk/bin/aicc PYTORCH_ROCM_ARCH=gfx938 python3 setup.py bdist_wheel
 python3 -m pytest -q op_test/test_mqa_logits.py
 ```
-
-### Masked GEMM + activation + quant（两个 kernel）
-
-新增 `m_grouped_w4a8_gemm_nt_masked_act_quant_fused`、
-`m_grouped_fp8_gemm_nt_masked_act_quant_fused`、
-`m_grouped_int8_gemm_nt_masked_act_quant_fused`。第一个 kernel 执行现有
-GEMM + activation 并写入 BF16 workspace；第二个 kernel 在同一 stream
-对有效行按连续 128 列分组动态量化。GEMM 中间结果及 activation 输出沿用
-`act_fused` 的 BF16 舍入规则，权重打包和输入 scale 约定也保持一致。
-
-```python
-batch_m, threshold = deepgemm.m_grouped_fp8_gemm_nt_masked_act_quant_fused(
-    (a, a_scale), (packed_b, b_scale), (q, q_scale),
-    masked_m, expected_m_per_group,
-    config={"MODE": 1002},
-    workspace=bf16_workspace,  # 可省略，由接口分配
-    activation="swiglu",
-)
-```
-
-- `q` 为连续 `[E,M,D]`：FP8/W4A8 算子输出 `torch.float8_e4m3fn`，INT8 算子输出 `torch.int8`。
-- `q_scale` 为连续 FP32 `[E,M,ceil(D/128)]`，反量化为 `q * q_scale`。
-- 每组 scale 为 `max(absmax, 1e-4) / qmax`，FP8 的 qmax 为 448，INT8 为 127；INT8 使用最近偶数舍入。
-- `bf16_workspace` 为连续 BF16 `[E,M,D]`，与输出位于同一设备。仅有效行被写入，mask 外的 workspace、q、q_scale 保持原值。
-- 支持原有八种 activation 及其参数。门控激活的 GEMM 输出列数为 `2D`。
-- FP8 支持 MODE 1001/1002；INT8、W4A8 支持 MODE 1002。架构范围沿用对应 `act_fused`。
-- 首版不支持 overlap：`enable_overlap` 必须为 False，`signal` 必须为 None；返回值是 GEMM 调度信息，不表示可用于量化输出的 overlap 通知。
-
-源码入口统一为 `m_grouped_{fp8,int8,w4a8}_gemm_nt_masked_fused.cu`，
-分别 include 同名目录下的 `act_fused/dispatch.inc.cuh` 与
-`act_quant_fused/dispatch.inc.cuh`。共享量化 kernel 位于
-`csrc/include/masked_act_quant.cuh`。

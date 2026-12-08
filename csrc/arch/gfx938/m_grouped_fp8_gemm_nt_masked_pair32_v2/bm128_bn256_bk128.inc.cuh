@@ -73,22 +73,6 @@ struct Params {
 };
 
 // Exchange all eight BF16 values before waiting once for the four packed pairs.
-__device__ __forceinline__ void ds_bpermute_bf16x8(int source_byte_index, bf16x8& bits) {
-    using packed_pairs = uint32_t __attribute__((ext_vector_type(4)));
-    const packed_pairs input = __builtin_bit_cast(packed_pairs, bits);
-    packed_pairs shuffled;
-    asm volatile("ds_bpermute_b32 %0, %4, %5\n\t"
-                 "ds_bpermute_b32 %1, %4, %6\n\t"
-                 "ds_bpermute_b32 %2, %4, %7\n\t"
-                 "ds_bpermute_b32 %3, %4, %8\n\t"
-                 "s_waitcnt lgkmcnt(0)"
-                 : "=&v"(shuffled[0]), "=&v"(shuffled[1]),
-                   "=&v"(shuffled[2]), "=&v"(shuffled[3])
-                 : "v"(source_byte_index), "v"(input[0]), "v"(input[1]),
-                   "v"(input[2]), "v"(input[3]));
-    bits = __builtin_bit_cast(bf16x8, shuffled);
-}
-
 __device__ __forceinline__ void block_barrier() {
     __builtin_hcu_sched_barrier(0);
     asm volatile("s_barrier\n" ::: "memory");
@@ -306,8 +290,7 @@ __device__ __forceinline__ uint16_t bf16_bits(float value) {
     return static_cast<uint16_t>(converted.bits >> 16);
 }
 
-// Scale and convert in accumulator-owner lanes, then permute for contiguous stores.
-// Every lane participates in the exchange; only valid destination rows are stored.
+// Direct accumulator-owner stores; lanes 0/16/32/48 share one row.
 template <int kActiveM>
 __device__ __forceinline__ void pair32_writeback_bf16(
     const Params& params, int expert, int row_base, int col_base,
@@ -316,42 +299,45 @@ __device__ __forceinline__ void pair32_writeback_bf16(
     const int row_in_tile = lane_id & 15;
     const int col_group = lane_id >> 4;
     const int local_col = consumer_id * 32 + col_group * 8;
+    const int64_t tile_base =
+        (static_cast<int64_t>(expert) * params.size_m + row_base) * params.size_n + col_base;
+    const uint64_t address = reinterpret_cast<uint64_t>(params.output + tile_base);
+    uint32x4 output_resource{static_cast<uint32_t>(address),
+        static_cast<uint32_t>(address >> 32), 0xffffffffu, 0x00020000u};
+    const uint32_t stride = static_cast<uint32_t>(params.size_n) * sizeof(uint16_t);
+    // Match make_buffer_rsrc<true>: byte stride encoded in descriptor word 1.
+    output_resource[1] |= (1u << 30) | ((stride & 0x3fffu) << 16);
+    // Retain a 64-bit store fallback for extreme row strides.
+    const bool use_buffer = static_cast<uint64_t>(kBlockM) * stride <= 0xffffffffull;
     float weight_scales[8];
     #pragma unroll
     for (int column = 0; column < 8; ++column) {
         weight_scales[column] = scales[kBlockM + local_col + column];
     }
-    const int read_row = lane_id >> 2;
-    const int read_group = lane_id & 3;
-    const int source_byte_index = (read_row + 16 * read_group) * 4;
     #pragma unroll
     for (int subtile = 0; subtile < kActiveM; ++subtile) {
         const int local_row = subtile * 16 + row_in_tile;
-        bf16x8 result = {};
         if (local_row < valid_rows) {
             const float row_scale = scales[local_row];
+            bf16x8 result;
             #pragma unroll
             for (int column = 0; column < 4; ++column) {
                 result[column * 2] = bf16_bits(
-                    accumulators[subtile][0][column] * row_scale * weight_scales[column * 2]);
+                    static_cast<float>(accumulators[subtile][0][column]) * row_scale * weight_scales[column * 2]);
                 result[column * 2 + 1] = bf16_bits(
-                    accumulators[subtile][1][column] * row_scale * weight_scales[column * 2 + 1]);
+                    static_cast<float>(accumulators[subtile][1][column]) * row_scale * weight_scales[column * 2 + 1]);
+            }
+            if (use_buffer) {
+                const uint32_t offset = static_cast<uint32_t>(local_row) * stride + local_col * sizeof(uint16_t);
+                const uint32x4 packed = __builtin_bit_cast(uint32x4, result);
+                asm volatile("buffer_store_dwordx4 %0,%1,%2,0 offen\n"
+                    :: "v"(packed), "v"(offset), "s"(output_resource) : "memory");
+            } else {
+                *reinterpret_cast<bf16x8*>(params.output + tile_base +
+                    static_cast<int64_t>(local_row) * params.size_n + local_col) = result;
             }
         }
-        // All 64 lanes participate, including zero-filled masked source rows.
-        // Keep the exchange outside the valid-row branch; index is in bytes.
-        ds_bpermute_bf16x8(source_byte_index, result);
-        // lane 0..3 -> first row, lane 4..7 -> second row; eight BF16 per lane.
-        const int output_local_row = subtile * 16 + read_row;
-        if (output_local_row < valid_rows) {
-            const int64_t output_row = static_cast<int64_t>(expert) * params.size_m
-                                     + row_base + output_local_row;
-            const int64_t offset = output_row * params.size_n + col_base
-                                 + consumer_id * 32 + read_group * 8;
-            *reinterpret_cast<bf16x8*>(params.output + offset) = result;
-        }
     }
-
 }
 
 template <int kActiveM>
