@@ -238,7 +238,7 @@ def main():
         names = DEFAULT_CASES
     else:
         names = [args.case]
-    print(f"using DeepGEMM source tree, big tile mode={MODE_BIG_TILE}, SIZE_M={SIZE_M}, cases={len(names)}")
+    print(f"using repo_deepgemm big tile mode={MODE_BIG_TILE}, SIZE_M={SIZE_M}, cases={len(names)}")
     results = []
     for name in names:
         results.append(run_case(CASES[name], args.warmup, args.iters, not args.skip_correctness, args.verbose))
