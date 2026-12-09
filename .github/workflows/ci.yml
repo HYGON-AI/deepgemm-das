@@ -1,0 +1,351 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+name: DeepGEMM CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_target:
+    branches: [main]
+    types: [labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Fork pull_request events and unrelated labels must not cancel an approved run.
+  group: deepgemm-ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request_target' && github.event.label.name || github.event_name }}
+  cancel-in-progress: true
+
+env:
+  DTK_VERSION: ${{ vars.DTK_VERSION }}
+  PYPI_URL: ${{ vars.PYPI_URL }}
+  AICC_BASE_URL: ${{ vars.AICC_BASE_URL }}
+
+jobs:
+  authorize:
+    name: Authorize CI
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'pull_request_target' &&
+       github.event.pull_request.head.repo.full_name != github.repository &&
+       github.event.label.name == 'run-hygon-ci')
+    runs-on: hygon-cpu
+    timeout-minutes: 5
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Check who applied the fork approval label
+        if: github.event_name == 'pull_request_target'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL_ACTOR: ${{ github.event.sender.login }}
+        run: |
+          set -euo pipefail
+          permission="$(curl -fsS --retry 3 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/collaborators/${LABEL_ACTOR}/permission" \
+            | sed -n 's/.*"permission"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p')"
+          case "${permission}" in
+            admin|write) ;;
+            *) echo "::error::run-hygon-ci must be applied by someone with repository write access."; exit 1 ;;
+          esac
+
+      - name: Check out trusted base for fork merge resolution
+        if: github.event_name == 'pull_request_target'
+        uses: actions/checkout@v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Resolve the source commit
+        id: source
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          APPROVED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          sha="${GITHUB_SHA}"
+          if [[ "${GITHUB_EVENT_NAME}" == pull_request_target ]]; then
+            # Read the merge object without checking out or running fork code.
+            git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/merge"
+            sha="$(git rev-parse FETCH_HEAD)"
+            head="$(git cat-file -p "${sha}" | awk '/^$/ { body=1 } !body && /^parent / && ++parents == 2 { print $2 }')"
+            if [[ "${head}" != "${APPROVED_HEAD}" ]]; then
+              echo "::error::The PR head changed after labeling. Review the new head and apply run-hygon-ci again."
+              exit 1
+            fi
+          fi
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Build wheel (torch ${{ matrix.torch }})
+    needs: authorize
+    runs-on: hygon-build
+    timeout-minutes: 180
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ vars.DTK_VERSION }}-rockylinux8.6-py${{ vars.PY_VERSION }}
+      options: --volume /opt/hyhal:/opt/hyhal:ro
+    strategy:
+      fail-fast: false
+      matrix:
+        torch: ["2.11.0", "2.13.0"]
+    env:
+      TORCH_VERSION: ${{ matrix.torch }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4.4.0
+        with:
+          ref: ${{ needs.authorize.outputs.source_sha }}
+          persist-credentials: false
+
+      - name: Mark workspace safe for git
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Prepare DTK and Python environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${DTK_VERSION:?}" "${TORCH_VERSION:?}" "${PYPI_URL:?}"
+
+          PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname or "")')"
+          : "${PIP_TRUSTED_HOST:?PYPI_URL must include the package server hostname}"
+          DTK_PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${DTK_VERSION//./}/+simple/"
+          printf 'PIP_TRUSTED_HOST=%s\nDTK_PIP_INDEX_URL=%s\n' \
+            "${PIP_TRUSTED_HOST}" "${DTK_PIP_INDEX_URL}" >> "${GITHUB_ENV}"
+
+          python -m pip install --no-cache-dir -i "${DTK_PIP_INDEX_URL}" \
+            --trusted-host "${PIP_TRUSTED_HOST}" "torch==${TORCH_VERSION}"
+
+          if [[ -n "${AICC_BASE_URL:-}" ]]; then
+            installer="$(mktemp)"
+            trap 'rm -f -- "${installer}"' EXIT
+            curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused \
+              "${AICC_BASE_URL%/}/hcu_llvm_installer.sh" -o "${installer}"
+            bash "${installer}"
+          fi
+
+          if [[ -f /opt/dtk/env.sh ]]; then source /opt/dtk/env.sh; fi
+          python -c 'import torch; assert torch.version.hip, "expected a HIP build"; print("torch", torch.__version__, "hip", torch.version.hip)'
+
+      - name: Build manylinux wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f /opt/dtk/env.sh ]]; then source /opt/dtk/env.sh; fi
+          bash ci_script/build_wheel_and_manylinux.sh
+          git rev-parse HEAD > dist/ci-merge-sha
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepgemm-wheel-torch${{ matrix.torch }}
+          path: |
+            dist/*manylinux*.whl
+            dist/ci-merge-sha
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  test:
+    name: Test (${{ matrix.runner_tag }} / torch ${{ matrix.torch }})
+    needs: [authorize, build]
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 360
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ vars.DTK_VERSION }}-rockylinux8.6-py${{ vars.PY_VERSION }}
+      options: >-
+        --volume /opt/hyhal:/opt/hyhal:ro
+        --device /dev/kfd:/dev/kfd
+        --device /dev/dri:/dev/dri
+        --cap-add=SYS_PTRACE
+        --privileged
+        --shm-size 16g
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runs_on: hygon-bw1100-4card, runner_tag: bw1100, torch: "2.11.0" }
+          - { runs_on: hygon-bw1100-4card, runner_tag: bw1100, torch: "2.13.0" }
+          - { runs_on: hygon-bw1000-4card, runner_tag: bw1000, torch: "2.11.0" }
+          - { runs_on: hygon-bw1000-4card, runner_tag: bw1000, torch: "2.13.0" }
+    env:
+      TORCH_VERSION: ${{ matrix.torch }}
+      CI_NAME: ${{ format('{0}_dtk{1}_torch{2}_py{3}', matrix.runner_tag, vars.DTK_VERSION, matrix.torch, vars.PY_VERSION) }}
+      CI_TEST_BRANCH: ci-${{ matrix.runner_tag }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4.4.0
+        with:
+          ref: ${{ needs.authorize.outputs.source_sha }}
+          persist-credentials: false
+
+      - name: Download wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: deepgemm-wheel-torch${{ matrix.torch }}
+          path: dist
+
+      - name: Verify the wheel matches this tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if [[ "$(cat dist/ci-merge-sha)" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::The wheel and the checked-out source were built from different commits."
+            exit 1
+          fi
+
+      - name: Name the merge commit for optest
+        shell: bash
+        run: |
+          git switch --create "${CI_TEST_BRANCH}"
+
+      - name: Prepare DTK and Python environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${DTK_VERSION:?}" "${TORCH_VERSION:?}" "${PYPI_URL:?}"
+
+          PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname or "")')"
+          : "${PIP_TRUSTED_HOST:?PYPI_URL must include the package server hostname}"
+          DTK_PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${DTK_VERSION//./}/+simple/"
+          printf 'PIP_TRUSTED_HOST=%s\nDTK_PIP_INDEX_URL=%s\n' \
+            "${PIP_TRUSTED_HOST}" "${DTK_PIP_INDEX_URL}" >> "${GITHUB_ENV}"
+
+          python -m pip install -i "${DTK_PIP_INDEX_URL}" \
+            --trusted-host "${PIP_TRUSTED_HOST}" "torch==${TORCH_VERSION}" triton optest
+
+          if [[ -n "${AICC_BASE_URL:-}" ]]; then
+            installer="$(mktemp)"
+            trap 'rm -f -- "${installer}"' EXIT
+            curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused \
+              "${AICC_BASE_URL%/}/hcu_llvm_installer.sh" -o "${installer}"
+            bash "${installer}"
+          fi
+
+          if [[ -f /opt/dtk/env.sh ]]; then source /opt/dtk/env.sh; fi
+          python -c 'import torch; assert torch.version.hip, "expected a HIP build"; print("torch", torch.__version__, "hip", torch.version.hip)'
+
+      - name: Run operator tests
+        id: optest
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f /opt/dtk/env.sh ]]; then source /opt/dtk/env.sh; fi
+          python -m pip install --force-reinstall --no-deps dist/*manylinux*.whl
+          optest --op_name deepgemm --test_mode all --test_dir "$GITHUB_WORKSPACE"
+
+      - name: Generate JUnit report
+        id: junit
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: python ci_script/optest_to_junit.py "$GITHUB_WORKSPACE" "${CI_NAME}"
+
+      - name: Summarize test results
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from html import escape
+          from pathlib import Path
+
+          name = os.environ["CI_NAME"]
+          report = Path(os.environ["GITHUB_WORKSPACE"]) / "op_test/ci_tests" / f"{name}_deepgemm_performance_output.xml"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"## {name}\n\n")
+              if not report.is_file():
+                  summary.write("No JUnit report was produced.\n")
+                  raise SystemExit(0)
+
+              suite = ET.parse(report).getroot()
+              summary.write("| Result | Count |\n|---|---:|\n")
+              for result in ("tests", "failures", "errors", "skipped"):
+                  summary.write(f"| {result} | {suite.get(result, '0')} |\n")
+
+              failed_cases = [
+                  case.get("name", "") for case in suite.iter("testcase")
+                  if case.find("failure") is not None or case.find("error") is not None
+              ]
+              if failed_cases:
+                  summary.write("\n<details><summary>Failed cases</summary>\n\n")
+                  for case in failed_cases:
+                      summary.write(f"- <code>{escape(case)}</code>\n")
+                  summary.write("\n</details>\n")
+          PY
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepgemm-test-${{ matrix.runner_tag }}-torch${{ matrix.torch }}
+          path: |
+            op_test/ci_tests/${{ env.CI_NAME }}_deepgemm_performance_output.xml
+            dist/*manylinux*.whl
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 7
+
+      - name: Mark operator-test failure
+        if: always() && (steps.optest.outcome == 'failure' || steps.junit.outcome == 'failure')
+        shell: bash
+        run: exit 1
+
+  ci-gate:
+    name: CI Gate
+    needs: [authorize, build, test]
+    if: ${{ !cancelled() && needs.authorize.result != 'skipped' }}
+    runs-on: hygon-cpu
+    timeout-minutes: 5
+    steps:
+      - name: Require authorization, builds and tests to pass
+        shell: bash
+        env:
+          AUTHORIZE_RESULT: ${{ needs.authorize.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          printf 'Authorization: %s\nBuild wheels:  %s\nOperator tests: %s\n' \
+            "${AUTHORIZE_RESULT}" "${BUILD_RESULT}" "${TEST_RESULT}"
+          [[ "${AUTHORIZE_RESULT}" == success && "${BUILD_RESULT}" == success && "${TEST_RESULT}" == success ]]
+
+  cleanup-label:
+    name: Cleanup CI label
+    needs: ci-gate
+    if: >
+      !cancelled() && needs.ci-gate.result != 'skipped' &&
+      github.event_name == 'pull_request_target' &&
+      github.event.label.name == 'run-hygon-ci'
+    runs-on: hygon-cpu
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Remove run-hygon-ci label
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          status="$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' -X DELETE \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/run-hygon-ci")"
+          if [[ "${status}" != 200 && "${status}" != 204 && "${status}" != 404 ]]; then
+            echo "::error::Removing run-hygon-ci returned HTTP ${status}."
+            exit 1
+          fi

@@ -1,0 +1,107 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+name: Publish Nightly Wheels
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deepgemm-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish (dtk${{ matrix.dtk }} / py${{ matrix.py }} / torch${{ matrix.torch }})
+    if: github.ref == 'refs/heads/main'
+    runs-on: hygon-build
+    timeout-minutes: 180
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.dtk }}-rockylinux8.6-py${{ matrix.py }}
+      options: --volume /opt/hyhal:/opt/hyhal:ro
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { dtk: "26.10", py: "3.12", torch: "2.11.0" }
+          - { dtk: "26.10", py: "3.12", torch: "2.13.0" }
+          - { dtk: "26.04", py: "3.10", torch: "2.11.0" }
+    env:
+      DTK_VERSION: ${{ matrix.dtk }}
+      TORCH_VERSION: ${{ matrix.torch }}
+      PYPI_URL: ${{ vars.PYPI_URL }}
+      AICC_BASE_URL: ${{ vars.AICC_BASE_URL }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Mark workspace safe for git
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Prepare DTK and Python environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${DTK_VERSION:?}" "${TORCH_VERSION:?}" "${PYPI_URL:?}"
+
+          PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname or "")')"
+          : "${PIP_TRUSTED_HOST:?PYPI_URL must include the package server hostname}"
+          DTK_PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${DTK_VERSION//./}/+simple/"
+          printf 'PIP_TRUSTED_HOST=%s\nDTK_PIP_INDEX_URL=%s\n' \
+            "${PIP_TRUSTED_HOST}" "${DTK_PIP_INDEX_URL}" >> "${GITHUB_ENV}"
+
+          python -m pip install --no-cache-dir -i "${DTK_PIP_INDEX_URL}" \
+            --trusted-host "${PIP_TRUSTED_HOST}" "torch==${TORCH_VERSION}"
+
+          if [[ -n "${AICC_BASE_URL:-}" ]]; then
+            installer="$(mktemp)"
+            trap 'rm -f -- "${installer}"' EXIT
+            curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused \
+              "${AICC_BASE_URL%/}/hcu_llvm_installer.sh" -o "${installer}"
+            bash "${installer}"
+          fi
+
+          if [[ -f /opt/dtk/env.sh ]]; then source /opt/dtk/env.sh; fi
+          python -c 'import torch; assert torch.version.hip, "expected a HIP build"; print("torch", torch.__version__, "hip", torch.version.hip)'
+
+      - name: Build and repair the wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f /opt/dtk/env.sh ]]; then source /opt/dtk/env.sh; fi
+          bash ci_script/build_wheel_and_manylinux.sh
+
+          python -m pip install ciupload -i "${DTK_PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}"
+          CIUpload REPAIR \
+            --dtk_version "${DTK_VERSION//./}" \
+            --torch_version "${TORCH_VERSION}" \
+            --git_commit "$(git rev-parse --short=6 HEAD)" \
+            --outputdir output \
+            -f dist/*manylinux*.whl
+          test -f output/*.whl
+
+      - name: Publish wheel to DevPI
+        shell: bash
+        env:
+          PYPI_NIGHTLY_PASSWORD: ${{ secrets.PYPI_NIGHTLY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${PYPI_NIGHTLY_PASSWORD:?missing PYPI_NIGHTLY_PASSWORD secret}"
+          CIUpload NIGHTLY \
+            --devpi_url "${PYPI_URL}" \
+            --password "${PYPI_NIGHTLY_PASSWORD}" \
+            --dtk_version "${DTK_VERSION//./}" \
+            -f output/*.whl \
+            --record
+
+      - name: Cleanup build tree
+        if: always()
+        shell: bash
+        run: rm -rf build dist output deepgemm.egg-info
