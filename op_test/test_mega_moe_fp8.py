@@ -196,7 +196,7 @@ def _start_hang_watchdog(sym_buffer, rank_idx, num_ranks, num_experts, max_token
     _sig_h = torch.empty(_sig_bytes, dtype=torch.uint8, pin_memory=True)
     _hr_bytes = 1024 * 4
     _hr_h = torch.empty(_hr_bytes, dtype=torch.uint8, pin_memory=True)
-    _hip = ctypes.CDLL("libamdhip64.so")
+    _hip = ctypes.CDLL("libgalaxyhip.so")
     _wd_side = torch.cuda.Stream()
     try:
         import deepgemm.mega._C as mega_C
