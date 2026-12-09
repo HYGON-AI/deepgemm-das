@@ -39,7 +39,13 @@ def fp8_gemm(a: Tuple[torch.Tensor, torch.Tensor],
         beta = torch.tensor(0, dtype=torch.float32, device='cpu')
     else:
         raise ("不支持类型")
-    op.fp8_gemm(b[0], a[0], b[1], a[1], d, n, m, k, batch, gemm_layout, alpha, beta, None)
+    a_scale = a[1]
+    b_scale = b[1]
+    if a_scale.numel() == 1:
+        a_scale = a_scale.reshape(1).expand(batch * m).contiguous()
+    if b_scale.numel() == 1:
+        b_scale = b_scale.reshape(1).expand(batch * n).contiguous()
+    op.fp8_gemm(b[0], a[0], b_scale, a_scale, d, n, m, k, batch, gemm_layout, alpha, beta, None)
 
 
 def fp8_gemm_hipc(a: Tuple[torch.Tensor, torch.Tensor],

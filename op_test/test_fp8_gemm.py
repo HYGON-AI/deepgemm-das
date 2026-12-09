@@ -75,6 +75,41 @@ def test_accuracy(m, n, k, out_dtype):
     _test_accuracy_once(m, n, k, out_dtype, "cuda")
 
 
+@pytest.mark.parametrize("scale_a_kind,scale_b_kind", [
+    ("scalar", "scalar"),
+    ("one_element", "one_element"),
+    ("scalar", "rows"),
+    ("rows", "scalar"),
+    ("one_element", "rows"),
+    ("rows", "one_element"),
+])
+@pytest.mark.parametrize("transpose_weight", [False, True])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
+def test_scalar_scales(scale_a_kind, scale_b_kind, transpose_weight, out_dtype):
+    torch.manual_seed(42)
+    m, n, k = 128, 256, 512
+    a = (torch.randn(m, k, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    b = (torch.randn(n, k, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    scales_a = {
+        "scalar": torch.tensor(0.125, device="cuda"),
+        "one_element": torch.tensor([0.125], device="cuda"),
+        "rows": torch.linspace(0.1, 0.2, m, device="cuda"),
+    }
+    scales_b = {
+        "scalar": torch.tensor(0.25, device="cuda"),
+        "one_element": torch.tensor([0.25], device="cuda"),
+        "rows": torch.linspace(0.2, 0.3, n, device="cuda"),
+    }
+    scale_a, scale_b = scales_a[scale_a_kind], scales_b[scale_b_kind]
+    reference = torch_fp8_gemm(a, b.t(), scale_a, scale_b, out_dtype)
+    output = torch.full((m, n), float("nan"), device="cuda", dtype=out_dtype)
+    weight = b.t() if transpose_weight else b
+
+    fp8_gemm((a, scale_a), (weight, scale_b), output)
+
+    torch.testing.assert_close(output, reference, rtol=0.02, atol=0.01)
+
+
 def _prepare_fp8_gemm_tensors(M, N, K, device, out_dtype=torch.bfloat16):
     """准备 fp8_gemm 所需的 (a, scale_a), (b, scale_b), output。NT: a [M,K], b [K,N] -> out [M,N]。"""
     fp8_info = torch.finfo(torch.float8_e4m3fn)
