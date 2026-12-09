@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: MIT
 #define W4A8_MASKED_ACT_FUSED_PYBIND \
     m.def("m_grouped_w4a8_gemm_nt_masked_act_fused", \
@@ -30,7 +31,6 @@
         py::arg("alpha") = 1.0, \
         py::arg("limit") = 7.0);
 
-// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #define M_GROUP_GEMM_NT_CONTIGUOUS_PYBIND \
     m.def("m_grouped_w8a8_gemm_nt_nopad_contiguous", &deepgemm::dispatch::m_grouped_w8a8_gemm_nt_nopad_contiguous, "m_grouped_w8a8_gemm_nt_nopad_contiguous", \
         py::arg("input"), \

@@ -8,10 +8,9 @@ enum class Type : int64_t {
     SwiGLU = 4, GeGLU = 5, SwiGLUStep = 6, SwiGLUGptOss = 7
 };
 struct Params { float alpha; float limit; };
-extern "C" __device__ float fast_div(float, float) __asm("llvm.amdgcn.fdiv.fast");
 extern "C" __device__ float exp2_f32(float) __asm("llvm.exp2.f32");
 __device__ __forceinline__ float silu(float x, float alpha = 1.0f) {
-    return fast_div(x, 1.0f + exp2_f32(-alpha * x * 0x1.715476p0f));
+    return __fdividef(x, 1.0f + exp2_f32(-alpha * x * 0x1.715476p0f));
 }
 __device__ __forceinline__ float gelu(float x) {
     return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
