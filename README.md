@@ -1,156 +1,107 @@
 # deepgemm
+
 ## 简介
-DeepGEMM是一个专为简洁高效的通用矩阵相乘（GEMM）而设计的库。它支持普通和混合专家（MoE）分组场景的FP8/INT8/BF16.
+
+DeepGEMM 是面向 HCU 的高效矩阵乘法库，支持多种数据类型的 GEMM 和 MoE 分组计算。
 
 ## 上游归属
 
-本仓库基于 DeepGEMM 进行适配和扩展。
+本仓库基于 DeepGEMM 进行 HCU 平台适配和扩展。
 
-- 上游仓库：https://github.com/deepseek-ai/DeepGEMM.git
-- 上游分支：main
-- 上游 Commit：559d79fb6994a58b8a15b4b93bf13ccc16edf247
+- 上游仓库：[deepseek-ai/DeepGEMM](https://github.com/deepseek-ai/DeepGEMM.git)
+- 上游分支：`main`
+- 初始公开版登记的上游 Commit：`559d79fb6994a58b8a15b4b93bf13ccc16edf247`
 - 上游许可证：MIT
 - Modified by Hygon Information Technology Co., Ltd.
 
 ## 安装
-环境依赖：
-    pytorch2.0以上
-    dtk24.04\dtk25.04\dtk26.04 
 
+环境要求沿用当前实现：PyTorch 2.0 以上、DTK 24.04 / 25.04 / 26.04 / 26.10。不同算子和架构的具体要求见 API 文档与对应测试。
 
-安装脚本：
-    python3 setup.py bdist_wheel
+```bash
+python3 setup.py bdist_wheel
+```
+
+MegaMoE fabric 通信需要 DTK 26.10+；旧 DTK 下的 HIP IPC 路径和构建说明见 [MegaMoE 文档](megamoe/README.md)。
 
 ## 算子介绍
-### 核心算子
 
-说明：下表列出推荐使用的 Python 对外接口。`deepgemm.op.*` 中保留了部分底层接口，主要用于兼容、ASM/HIP 路径对比和内部调试；框架侧集成建议优先调用下表接口。
+### Grouped GEMM
 
-INT8/FP8 group GEMM 的权重布局按算子路径区分：masked marlin 路径使用 marlin/marlin2 layout；contiguous 和 low-latency 路径推荐使用 W6 packed layout。
+下表列出主要 Python 接口。权重重排函数必须与对应算子及配置配套使用；不同路径的权重布局不能直接混用。
 
-<table>
-    <th>算子接口</th><th>算子介绍</th><th>架构路径</th>
-    <tr>
-        <td>m_grouped_w4a8_gemm_nt_masked</td>
-        <td>input 为 int8，weight 为 int4，输出 bf16，masked group GEMM，weight 使用 marlin/marlin2 layout</td>
-        <td>gfx936 / gfx938</td>
-    </tr>
-    <tr>
-        <td>m_grouped_w4a8_gemm_nt_masked_hipc</td>
-        <td>input 为 int8，weight 为 int4，输出 bf16，masked group GEMM，weight 需要先使用 pack_w4a8_moe_hipc_weight 转成 HIPC 专用 layout</td>
-        <td>gfx936 / gfx938 HIPC 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_w8a8_gemm_nt_masked</td>
-        <td>input 为 int8，weight 为 int8，输出 bf16，masked group GEMM，weight 使用 marlin layout</td>
-        <td>gfx938 marlin 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_w8a8_gemm_nt_masked_gfx936</td>
-        <td>input 为 int8，weight 为 int8，输出 bf16，masked group GEMM，weight 使用 W6 packed layout，由 pack_w8a8_gfx936_weight_to_w6 生成</td>
-        <td>gfx936 HIPC 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_bf16_gemm_nt_masked</td>
-        <td>input 为 bf16，weight 为 bf16，输出 bf16，masked group GEMM，不涉及量化权重重排</td>
-        <td>gfx936 / gfx938</td>
-    </tr>
-    <tr>
-        <td>m_grouped_fp8_gemm_nt_masked_ll</td>
-        <td>input 为 fp8，weight 为 fp8，输出 bf16，low-latency masked group GEMM，weight 使用 W6 packed layout</td>
-        <td>gfx938 low-latency 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_fp8_gemm_nt_masked_ll_tensor_wise</td>
-        <td>FP8 low-latency masked group GEMM，tensor-wise scale 版本，weight 使用 W6 packed layout</td>
-        <td>gfx938 low-latency 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_i8_gemm_nt_contiguous</td>
-        <td>input 为 int8，weight 为 int8，输出 bf16，contiguous group GEMM；weight 使用 pack_i8_contiguous_weight 预处理，shuffle_unique=1 默认走 shuffle-unique/HIPC 路径，shuffle_unique=0 在 gfx936/gfx92a 上走 ASM 路径；gfx938 不区分 0/1</td>
-        <td>gfx936 / gfx92a / gfx938 contiguous 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_w4a8_gemm_nt_contiguous_hipc</td>
-        <td>input 为 int8，weight 为 int4，输出 bf16/fp16，contiguous group GEMM；weight 需要先使用 pack_w4a8_moe_hipc_weight 转成 HIPC 专用 layout，m_indices 使用 -1 标记 padding 行</td>
-        <td>gfx936 / gfx938 HIPC contiguous 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_fp8_gemm_nt_contiguous</td>
-        <td>input 为 fp8，weight 为 fp8，输出 bf16，contiguous group GEMM，weight 使用 W6 packed layout</td>
-        <td>gfx938 contiguous 路径</td>
-    </tr>
-    <tr>
-        <td>m_grouped_fp8_gemm_nt_contiguous_tensor_wise</td>
-        <td>FP8 contiguous group GEMM，tensor-wise scale 版本，weight 使用 W6 packed layout</td>
-        <td>gfx938 contiguous 路径</td>
-    </tr>
-    <tr>
-        <td>fp8_gemm</td>
-        <td>普通 FP8 GEMM，NT layout，输出 bf16</td>
-        <td>gfx938 hipBLASLt 路径</td>
-    </tr>
-    <tr>
-        <td>einsum / fp8_einsum</td>
-        <td>常用 einsum 表达式封装；BF16 走 einsum/bmm 路径，FP8 走 fp8_gemm 路径</td>
-        <td>gfx938 路径</td>
-    </tr>
-</table>
+| 算子接口 | 权重准备 / 说明 | 架构支持 |
+| --- | --- | --- |
+| `m_grouped_w4a8_gemm_nt_contiguous_hipc` | `pack_w4a8_moe_hipc_weight`；contiguous W4A8 | gfx936 / gfx938 / gfx92a |
+| `m_grouped_w4a8_gemm_nt_masked_hipc` | `pack_w4a8_moe_hipc_weight`；masked W4A8 | gfx936 / gfx938 / gfx92a |
+| `m_grouped_i8_gemm_nt_contiguous` | `marlin_i8_contiguous_weight` / `pack_i8_contiguous_weight` | gfx936 / gfx938 / gfx92a |
+| `m_grouped_i8_gemm_nt_masked` | `marlin_i8_masked_weight` / `pack_i8_masked_weight` | gfx936 / gfx938 / gfx92a |
+| `m_grouped_fp8_gemm_nt_contiguous` | `marlin_fp8_contiguous_weight` / `pack_fp8_contiguous_weight` | gfx938 / gfx92a |
+| `m_grouped_fp8_gemm_nt_masked` | `marlin_fp8_masked_weight` / `pack_fp8_masked_weight` | gfx938 / gfx92a |
+| `m_grouped_bf16_gemm_nt_contiguous` | BF16 contiguous grouped GEMM，参数见 API 文档 | gfx936 / gfx938 / gfx92a |
+| `m_grouped_bf16_gemm_nt_masked` | BF16 masked grouped GEMM，参数见 API 文档 | gfx936 / gfx938 / gfx92a |
 
-历史底层接口说明：`deepgemm.op.*` 下部分旧接口仍保留，例如旧的 contiguous ASM 对比路径。这些接口可能使用不同的权重 layout，主要服务于历史兼容和测试验证；不建议框架侧直接依赖。
+当前实现还提供 pair32 / pair32_v2、FP8 masked activation 融合、W4A16 / WFP4A16 等接口。具体 dtype、shape、scale、默认配置和权重布局以当前接口实现及 [API 文档](<doc/deepgemm API 接口文档.md>) 为准。
 
-详细的算子参数、权重 layout、shape 约束和调用示例见：
+历史 ASM 接口与 HIPC 接口继续保留。`deepgemm.op.*` 包含底层入口；框架集成建议优先使用 Python 封装。
 
-[deepgemm API 接口文档](<doc/deepgemm API接口文档.md>)
+### 其他 GEMM 接口
+
+- `fp8_gemm` / `fp8_gemm_hipc`：普通 FP8 GEMM。
+- `einsum` / `fp8_einsum`：einsum 表达式接口。
+- `tf32_hc_prenorm_gemm`：TF32 GEMM 与平方和计算接口。
+- `w8a16_linear`：W8A16 linear 接口。
+
+### 非分页与分页 MQA logits
+
+- `mqa_logits`：窗口内的 query-key 分数计算，包含 BF16、INT8、FP8 和 BF16/FP4 路径，支持 Tensor 完整输出与 tuple 压缩输出。
+- `paged_mqa_logits`：分页 KV cache 的 logits 接口。
+- `page_mqa_logits_sparse_mask`、`page_mqa_logits_sparse_mask_grouped`、`page_mqa_logits_sparse_mask_grouped_int8`：稀疏分页接口。
+- `fp8_fp4_paged_mqa_logits`、`fp8_fp4_paged_sparse_mqa_logits`：FP8/FP4 分页接口，配合对应 metadata 准备函数使用。
+
+各接口的格式、架构支持、有效输出范围和调用示例见 [API 文档](<doc/deepgemm API 接口文档.md#兼容说明>)。非分页 MQA 回归测试：
+
+```bash
+python3 -m pytest -q op_test/test_mqa_logits.py
+```
+
+### mHC 与 MegaMoE
+
+- `mega_mhc` / `mega_mhc_prepare_fn`：mHC 融合计算与可选 Fn 预打包，参数见 [Python 接口](deepgemm/mega_mhc.py)。
+- `deepgemm.mega`：提供对称缓冲区、权重准备与融合 MoE 接口，包含 FP8、INT8、W4A8 路径。通信、架构及多卡测试要求见 [MegaMoE 文档](megamoe/README.md)。
+
+详细算子参数与调用示例见 [API 文档](<doc/deepgemm API 接口文档.md>)；算子注册说明见 [算子注册文档](<doc/deepgemm 算子注册.md>)。
 
 ## 差异
-与官方DeepGemm仓库中的相比：
 
-1.增加int8类型支持
-
-2.input与weight均使用perChannel量化
-
-3.INT8/FP8的group类gemm权重layout按路径区分：masked历史路径使用marlin/marlin2 layout，contiguous和low-latency路径推荐使用W6 packed layout
-
-4.contiguous接口input按照256的倍数对齐
-
-5.k_group_contiguous kernel暂不支持
+本仓库提供 HCU 平台上的 GEMM、量化权重重排、MQA logits 与融合 MoE 适配。架构、dtype、对齐要求和权重布局按接口与实现路径区分，见上述算子说明及 API 文档。
 
 ## 调试
 
-### 算子size打印
+### 算子 size 打印
 
-调试算子调用链路时，可以通过环境变量开启size打印。该功能默认关闭，关闭时不影响正常性能路径。
+```bash
+DEEPGEMM_PRINT_OP_SIZE=1 python3 your_script.py
+DEEPGEMM_PRINT_OP_SIZE=1 DEEPGEMM_PRINT_OP_SIZE_FILTER=w8a8 python3 your_script.py
+DEEPGEMM_PRINT_OP_SIZE=1 DEEPGEMM_PRINT_OP_SIZE_STATS=1 python3 your_script.py
+```
 
-开启方式：
-    DEEPGEMM_PRINT_OP_SIZE=1 python3 your_script.py
-
-例如：
-    DEEPGEMM_PRINT_OP_SIZE=1 python3 op_test/test_deepgemm_contiguous_w8a8_fp8.py
-
-可选过滤指定算子：
-    DEEPGEMM_PRINT_OP_SIZE=1 DEEPGEMM_PRINT_OP_SIZE_FILTER=w8a8 python3 your_script.py
-
-masked场景如需打印masked_m的sum/min/max：
-    DEEPGEMM_PRINT_OP_SIZE=1 DEEPGEMM_PRINT_OP_SIZE_STATS=1 python3 your_script.py
-
-注意：DEEPGEMM_PRINT_OP_SIZE_STATS=1会触发GPU同步，只建议调试时使用，性能测试时请关闭。
+该功能默认关闭。`DEEPGEMM_PRINT_OP_SIZE_STATS=1` 会触发 GPU 同步，性能测试时请关闭。
 
 ## License
 
 本项目名称：deepgemm-das
 
-本仓库基于上游 DeepGEMM 进行 HCU 平台适配和扩展，上游项目采用 MIT License 开源。
+上游 DeepGEMM 采用 MIT License，许可证全文见 [LICENSE](LICENSE)。文件中已有的独立许可证与第三方版权声明继续适用，Apache-2.0 全文见 [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)。
 
 Copyright (c) 2025 DeepSeek
 
-HCU adaptations, modifications, and original contributions by Hygon Information Technology Co., Ltd.
+Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
-- 许可证全文：[LICENSE](LICENSE)
-- 上游仓库：https://github.com/deepseek-ai/DeepGEMM.git
-- 上游分支：main
-- 上游 Commit：559d79fb6994a58b8a15b4b93bf13ccc16edf247
+Modified by Hygon Information Technology Co., Ltd.
+
+海光独立开发的新增代码与原创修改采用 MIT License；已有上游或第三方代码的版权和许可证声明继续适用。各文件已有的独立许可证声明不因本说明而变更。
 
 ## Third-Party
 
-第三方依赖、来源和许可证信息以后续合规确认清单为准。
+依赖、第三方代码、版权声明及来源核对状态见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
