@@ -299,7 +299,7 @@ def m_grouped_fp8_gemm_nt_masked_pair32_v2(
 
 
 
-def m_grouped_fp8_gemm_nt_masked_actop_fused(
+def m_grouped_fp8_gemm_nt_masked_act_fused(
     a: tuple[torch.Tensor, torch.Tensor],
     b: tuple[torch.Tensor, torch.Tensor],
     d: torch.Tensor,
@@ -345,7 +345,109 @@ def m_grouped_fp8_gemm_nt_masked_actop_fused(
     mode = (config['MODE'] if config is not None and 'MODE' in config else
             select_w8a8_masked_mode(int(expected_m_per_group), gemm_n,
                                    matrix_a.shape[2], matrix_a.shape[0], "hipc_pair32_v2"))
-    return op.m_grouped_fp8_gemm_nt_masked_actop_fused(
+    return op.m_grouped_fp8_gemm_nt_masked_act_fused(
+        matrix_a, matrix_b, a_scale, b_scale, masked_m, d,
+        enable_overlap, signal, mode, types[activation], alpha, limit)
+
+
+
+
+def m_grouped_int8_gemm_nt_masked_act_fused(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    enable_overlap: bool = False,
+    signal: Optional[torch.Tensor] = None,
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    activation: str = "none",
+    activation_params: Optional[Dict[str, float]] = None,
+) -> tuple[int, int]:
+    """pair32 INT8 GEMM + activation; BF16 intermediate rounding.
+
+    Gated activations take W=[E,2D,K] packed with pack_i8_weight_pair32
+    and write d=[E,M,D]. Non-gated activations write all GEMM columns.
+    BM32 MODE=1002 only. Returns (64, 2 * ceil(gemm_n / 256)).
+    """
+    import math
+
+    types = {"none": 0, "silu": 1, "gelu": 2, "gelu_tanh": 3,
+             "swiglu": 4, "geglu": 5, "swiglustep": 6, "swiglu_gpt_oss": 7}
+    if not isinstance(activation, str):
+        raise TypeError("activation must be a string")
+    activation = activation.lower()
+    if activation not in types:
+        raise ValueError(f"Unsupported activation: {activation}")
+    params = dict(activation_params or {})
+    allowed = ({"alpha", "limit"} if activation == "swiglu_gpt_oss" else
+               {"limit"} if activation == "swiglustep" else set())
+    if params.keys() - allowed:
+        raise ValueError(f"Unsupported parameters for {activation}: {params.keys() - allowed}")
+    alpha = float(params.get("alpha", 1.702 if activation == "swiglu_gpt_oss" else 1.0))
+    limit = float(params.get("limit", 7.0))
+    if not math.isfinite(alpha) or alpha <= 0:
+        raise ValueError("activation alpha must be finite and positive")
+    if not math.isfinite(limit) or limit < 0:
+        raise ValueError("activation limit must be finite and nonnegative")
+    matrix_a, a_scale = a
+    matrix_b, b_scale = b
+    mode = int(config['MODE']) if config is not None and 'MODE' in config else 1002
+    if mode != 1002:
+        raise ValueError("INT8 fused masked GEMM currently supports BM32 MODE=1002 only")
+    return op.m_grouped_int8_gemm_nt_masked_act_fused(
+        matrix_a, matrix_b, a_scale, b_scale, masked_m, d,
+        enable_overlap, signal, mode, types[activation], alpha, limit)
+
+
+
+def m_grouped_w4a8_gemm_nt_masked_act_fused(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    enable_overlap: bool = False,
+    signal: Optional[torch.Tensor] = None,
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    activation: str = "none",
+    activation_params: Optional[Dict[str, float]] = None,
+) -> tuple[int, int]:
+    """HIPC W4A8 GEMM + activation; BF16 intermediate rounding.
+
+    Gated activations take W=[E,2D,K] packed with pack_w4a8_moe_hipc_weight
+    and write d=[E,M,D]. Non-gated activations write all GEMM columns.
+    b_scale must be divided by 16, matching the W4A8 HIPC interface.
+    BM32 MODE=1002 only. Returns (64, 2 * ceil(gemm_n / 256)).
+    """
+    import math
+
+    types = {"none": 0, "silu": 1, "gelu": 2, "gelu_tanh": 3,
+             "swiglu": 4, "geglu": 5, "swiglustep": 6, "swiglu_gpt_oss": 7}
+    if not isinstance(activation, str):
+        raise TypeError("activation must be a string")
+    activation = activation.lower()
+    if activation not in types:
+        raise ValueError(f"Unsupported activation: {activation}")
+    params = dict(activation_params or {})
+    allowed = ({"alpha", "limit"} if activation == "swiglu_gpt_oss" else
+               {"limit"} if activation == "swiglustep" else set())
+    if params.keys() - allowed:
+        raise ValueError(f"Unsupported parameters for {activation}: {params.keys() - allowed}")
+    alpha = float(params.get("alpha", 1.702 if activation == "swiglu_gpt_oss" else 1.0))
+    limit = float(params.get("limit", 7.0))
+    if not math.isfinite(alpha) or alpha <= 0:
+        raise ValueError("activation alpha must be finite and positive")
+    if not math.isfinite(limit) or limit < 0:
+        raise ValueError("activation limit must be finite and nonnegative")
+    matrix_a, a_scale = a
+    matrix_b, b_scale = b
+    mode = int(config['MODE']) if config is not None and 'MODE' in config else 1002
+    if mode != 1002:
+        raise ValueError("W4A8 fused masked GEMM currently supports BM32 MODE=1002 only")
+    return op.m_grouped_w4a8_gemm_nt_masked_act_fused(
         matrix_a, matrix_b, a_scale, b_scale, masked_m, d,
         enable_overlap, signal, mode, types[activation], alpha, limit)
 
@@ -499,3 +601,188 @@ def m_grouped_bf16_gemm_nt_masked(a: torch.Tensor,
     op.m_grouped_bf16_gemm_nt_masked(a, b, d, masked_m, expected_m_per_group, mode)
     return d    
 
+
+
+def m_grouped_fp8_gemm_nt_masked_act_quant_fused(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: tuple[torch.Tensor, torch.Tensor],
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    enable_overlap: bool = False,
+    signal: Optional[torch.Tensor] = None,
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    workspace: Optional[torch.Tensor] = None,
+    activation: str = "none",
+    activation_params: Optional[Dict[str, float]] = None,
+) -> tuple[int, int]:
+    """Two kernels: GEMM + activation to BF16, then masked group-128 quant.
+
+    d=(quantized_output, output_scale), shapes [E,M,N] and [E,M,ceil(N/128)].
+    Output is FP8 E4M3FN; scale is FP32 and dequantization is q * scale.
+    Optional workspace is contiguous BF16 [E,M,N]; otherwise allocated here.
+    Masked rows are untouched. Overlap signaling is not supported yet.
+    Returns GEMM scheduling metadata (batch_m, threshold).
+    """
+    if enable_overlap or signal is not None:
+        raise ValueError("act_quant_fused does not support overlap signaling yet")
+    output, output_scale = d
+    if workspace is None:
+        workspace = torch.empty(output.shape, dtype=torch.bfloat16, device=output.device)
+    d = workspace
+
+    import math
+
+    types = {"none": 0, "silu": 1, "gelu": 2, "gelu_tanh": 3,
+             "swiglu": 4, "geglu": 5, "swiglustep": 6, "swiglu_gpt_oss": 7}
+    if not isinstance(activation, str):
+        raise TypeError("activation must be a string")
+    activation = activation.lower()
+    if activation not in types:
+        raise ValueError(f"Unsupported activation: {activation}")
+    params = dict(activation_params or {})
+    allowed = ({"alpha", "limit"} if activation == "swiglu_gpt_oss" else
+               {"limit"} if activation == "swiglustep" else set())
+    if params.keys() - allowed:
+        raise ValueError(f"Unsupported parameters for {activation}: {params.keys() - allowed}")
+    alpha = float(params.get("alpha", 1.702 if activation == "swiglu_gpt_oss" else 1.0))
+    limit = float(params.get("limit", 7.0))
+    if not math.isfinite(alpha) or alpha <= 0:
+        raise ValueError("activation alpha must be finite and positive")
+    if not math.isfinite(limit) or limit < 0:
+        raise ValueError("activation limit must be finite and nonnegative")
+    matrix_a, a_scale = a
+    matrix_b, b_scale = b
+    gated = types[activation] >= 4
+    gemm_n = d.shape[-1] * (2 if gated else 1)
+    mode = (config['MODE'] if config is not None and 'MODE' in config else
+            select_w8a8_masked_mode(int(expected_m_per_group), gemm_n,
+                                   matrix_a.shape[2], matrix_a.shape[0], "hipc_pair32_v2"))
+    return op.m_grouped_fp8_gemm_nt_masked_act_quant_fused(
+        matrix_a, matrix_b, a_scale, b_scale, masked_m, workspace,
+        output, output_scale, mode, types[activation], alpha, limit)
+
+
+def m_grouped_int8_gemm_nt_masked_act_quant_fused(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: tuple[torch.Tensor, torch.Tensor],
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    enable_overlap: bool = False,
+    signal: Optional[torch.Tensor] = None,
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    workspace: Optional[torch.Tensor] = None,
+    activation: str = "none",
+    activation_params: Optional[Dict[str, float]] = None,
+) -> tuple[int, int]:
+    """Two kernels: GEMM + activation to BF16, then masked group-128 quant.
+
+    d=(quantized_output, output_scale), shapes [E,M,N] and [E,M,ceil(N/128)].
+    Output is INT8; scale is FP32 and dequantization is q * scale.
+    Optional workspace is contiguous BF16 [E,M,N]; otherwise allocated here.
+    Masked rows are untouched. Overlap signaling is not supported yet.
+    Returns GEMM scheduling metadata (batch_m, threshold).
+    """
+    if enable_overlap or signal is not None:
+        raise ValueError("act_quant_fused does not support overlap signaling yet")
+    output, output_scale = d
+    if workspace is None:
+        workspace = torch.empty(output.shape, dtype=torch.bfloat16, device=output.device)
+    d = workspace
+
+    import math
+
+    types = {"none": 0, "silu": 1, "gelu": 2, "gelu_tanh": 3,
+             "swiglu": 4, "geglu": 5, "swiglustep": 6, "swiglu_gpt_oss": 7}
+    if not isinstance(activation, str):
+        raise TypeError("activation must be a string")
+    activation = activation.lower()
+    if activation not in types:
+        raise ValueError(f"Unsupported activation: {activation}")
+    params = dict(activation_params or {})
+    allowed = ({"alpha", "limit"} if activation == "swiglu_gpt_oss" else
+               {"limit"} if activation == "swiglustep" else set())
+    if params.keys() - allowed:
+        raise ValueError(f"Unsupported parameters for {activation}: {params.keys() - allowed}")
+    alpha = float(params.get("alpha", 1.702 if activation == "swiglu_gpt_oss" else 1.0))
+    limit = float(params.get("limit", 7.0))
+    if not math.isfinite(alpha) or alpha <= 0:
+        raise ValueError("activation alpha must be finite and positive")
+    if not math.isfinite(limit) or limit < 0:
+        raise ValueError("activation limit must be finite and nonnegative")
+    matrix_a, a_scale = a
+    matrix_b, b_scale = b
+    mode = int(config['MODE']) if config is not None and 'MODE' in config else 1002
+    if mode != 1002:
+        raise ValueError("INT8 fused masked GEMM currently supports BM32 MODE=1002 only")
+    return op.m_grouped_int8_gemm_nt_masked_act_quant_fused(
+        matrix_a, matrix_b, a_scale, b_scale, masked_m, workspace,
+        output, output_scale, mode, types[activation], alpha, limit)
+
+
+def m_grouped_w4a8_gemm_nt_masked_act_quant_fused(
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: tuple[torch.Tensor, torch.Tensor],
+    masked_m: torch.Tensor,
+    expected_m_per_group: int,
+    enable_overlap: bool = False,
+    signal: Optional[torch.Tensor] = None,
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    workspace: Optional[torch.Tensor] = None,
+    activation: str = "none",
+    activation_params: Optional[Dict[str, float]] = None,
+) -> tuple[int, int]:
+    """Two kernels: GEMM + activation to BF16, then masked group-128 quant.
+
+    d=(quantized_output, output_scale), shapes [E,M,N] and [E,M,ceil(N/128)].
+    Output is FP8 E4M3FN; scale is FP32 and dequantization is q * scale.
+    Optional workspace is contiguous BF16 [E,M,N]; otherwise allocated here.
+    Masked rows are untouched. Overlap signaling is not supported yet.
+    Returns GEMM scheduling metadata (batch_m, threshold).
+    """
+    if enable_overlap or signal is not None:
+        raise ValueError("act_quant_fused does not support overlap signaling yet")
+    output, output_scale = d
+    if workspace is None:
+        workspace = torch.empty(output.shape, dtype=torch.bfloat16, device=output.device)
+    d = workspace
+
+    import math
+
+    types = {"none": 0, "silu": 1, "gelu": 2, "gelu_tanh": 3,
+             "swiglu": 4, "geglu": 5, "swiglustep": 6, "swiglu_gpt_oss": 7}
+    if not isinstance(activation, str):
+        raise TypeError("activation must be a string")
+    activation = activation.lower()
+    if activation not in types:
+        raise ValueError(f"Unsupported activation: {activation}")
+    params = dict(activation_params or {})
+    allowed = ({"alpha", "limit"} if activation == "swiglu_gpt_oss" else
+               {"limit"} if activation == "swiglustep" else set())
+    if params.keys() - allowed:
+        raise ValueError(f"Unsupported parameters for {activation}: {params.keys() - allowed}")
+    alpha = float(params.get("alpha", 1.702 if activation == "swiglu_gpt_oss" else 1.0))
+    limit = float(params.get("limit", 7.0))
+    if not math.isfinite(alpha) or alpha <= 0:
+        raise ValueError("activation alpha must be finite and positive")
+    if not math.isfinite(limit) or limit < 0:
+        raise ValueError("activation limit must be finite and nonnegative")
+    matrix_a, a_scale = a
+    matrix_b, b_scale = b
+    mode = int(config['MODE']) if config is not None and 'MODE' in config else 1002
+    if mode != 1002:
+        raise ValueError("W4A8 fused masked GEMM currently supports BM32 MODE=1002 only")
+    return op.m_grouped_w4a8_gemm_nt_masked_act_quant_fused(
+        matrix_a, matrix_b, a_scale, b_scale, masked_m, workspace,
+        output, output_scale, mode, types[activation], alpha, limit)
+
+
+# Compatibility aliases; new code should use the *_act_fused names.
+m_grouped_fp8_gemm_nt_masked_actop_fused = m_grouped_fp8_gemm_nt_masked_act_fused
+m_grouped_int8_gemm_nt_masked_actop_fused = m_grouped_int8_gemm_nt_masked_act_fused
+m_grouped_w4a8_gemm_nt_masked_actop_fused = m_grouped_w4a8_gemm_nt_masked_act_fused

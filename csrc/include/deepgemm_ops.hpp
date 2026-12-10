@@ -1,6 +1,36 @@
-// SPDX-License-Identifier: MIT
-
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+#define W4A8_MASKED_ACT_FUSED_PYBIND \
+    m.def("m_grouped_w4a8_gemm_nt_masked_act_fused", \
+        &deepgemm::dispatch::m_grouped_w4a8_gemm_nt_masked_act_fused, \
+        "m_grouped_w4a8_gemm_nt_masked_act_fused", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("masked_m"), \
+        py::arg("output"), \
+        py::arg("enable_overlap"), \
+        py::arg("signal"), \
+        py::arg("mode"), \
+        py::arg("activation_type") = 0, \
+        py::arg("alpha") = 1.0, \
+        py::arg("limit") = 7.0); \
+    m.def("m_grouped_w4a8_gemm_nt_masked_act_quant_fused", \
+        &deepgemm::dispatch::m_grouped_w4a8_gemm_nt_masked_act_quant_fused, \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("masked_m"), \
+        py::arg("workspace"), \
+        py::arg("output"), \
+        py::arg("output_scale"), \
+        py::arg("mode"), \
+        py::arg("activation_type") = 0, \
+        py::arg("alpha") = 1.0, \
+        py::arg("limit") = 7.0);
+
 #define M_GROUP_GEMM_NT_CONTIGUOUS_PYBIND \
     m.def("m_grouped_w8a8_gemm_nt_nopad_contiguous", &deepgemm::dispatch::m_grouped_w8a8_gemm_nt_nopad_contiguous, "m_grouped_w8a8_gemm_nt_nopad_contiguous", \
         py::arg("input"), \
@@ -320,9 +350,9 @@
         py::arg("enable_overlap"), \
         py::arg("signal"), \
         py::arg("mode")); \
-    m.def("m_grouped_fp8_gemm_nt_masked_actop_fused", \
-        &deepgemm::dispatch::m_grouped_fp8_gemm_nt_masked_actop_fused, \
-        "m_grouped_fp8_gemm_nt_masked_actop_fused", \
+    m.def("m_grouped_fp8_gemm_nt_masked_act_fused", \
+        &deepgemm::dispatch::m_grouped_fp8_gemm_nt_masked_act_fused, \
+        "m_grouped_fp8_gemm_nt_masked_act_fused", \
         py::arg("input"), \
         py::arg("b_qweight"), \
         py::arg("a_scale"), \
@@ -335,6 +365,50 @@
         py::arg("activation_type") = 0, \
         py::arg("alpha") = 1.0, \
         py::arg("limit") = 7.0); \
+    m.def("m_grouped_int8_gemm_nt_masked_act_fused", \
+        &deepgemm::dispatch::m_grouped_int8_gemm_nt_masked_act_fused, \
+        "m_grouped_int8_gemm_nt_masked_act_fused", \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("masked_m"), \
+        py::arg("output"), \
+        py::arg("enable_overlap"), \
+        py::arg("signal"), \
+        py::arg("mode"), \
+        py::arg("activation_type") = 0, \
+        py::arg("alpha") = 1.0, \
+        py::arg("limit") = 7.0); \
+    m.def("m_grouped_fp8_gemm_nt_masked_act_quant_fused", \
+        &deepgemm::dispatch::m_grouped_fp8_gemm_nt_masked_act_quant_fused, \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("masked_m"), \
+        py::arg("workspace"), \
+        py::arg("output"), \
+        py::arg("output_scale"), \
+        py::arg("mode"), \
+        py::arg("activation_type") = 0, \
+        py::arg("alpha") = 1.0, \
+        py::arg("limit") = 7.0); \
+    m.def("m_grouped_int8_gemm_nt_masked_act_quant_fused", \
+        &deepgemm::dispatch::m_grouped_int8_gemm_nt_masked_act_quant_fused, \
+        py::arg("input"), \
+        py::arg("b_qweight"), \
+        py::arg("a_scale"), \
+        py::arg("b_scale"), \
+        py::arg("masked_m"), \
+        py::arg("workspace"), \
+        py::arg("output"), \
+        py::arg("output_scale"), \
+        py::arg("mode"), \
+        py::arg("activation_type") = 0, \
+        py::arg("alpha") = 1.0, \
+        py::arg("limit") = 7.0); \
+    W4A8_MASKED_ACT_FUSED_PYBIND; \
     m.def("m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2", \
         &deepgemm::dispatch::m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2, \
         "m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2", \
