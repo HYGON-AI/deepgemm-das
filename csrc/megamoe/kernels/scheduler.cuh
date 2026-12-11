@@ -380,8 +380,11 @@ expert_idx, nr,
     template <typename Func>
     __device__ void for_each_l1_block_dynamic(uint32_t* cursor,
                                               uint32_t* smem_tile_id,
-                                              Func&& func) {
-        fetch_expert_recv_count();
+                                              Func&& func,
+                                              bool skip_fetch = false) {
+        if (!skip_fetch) {
+            fetch_expert_recv_count();
+        }
         set_expert_idx(0);
         next_phase = BlockPhase::Linear1;
         const uint32_t wave_end = get_wave_expert_end_idx();

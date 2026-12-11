@@ -2624,7 +2624,8 @@ template <int32_t N, int K, int32_t GROUP_SIZE,
           int NUM_WARPS = 8, bool kIsInt8 = false,
           bool kAllWaveBarrier = false, int kAStagesArg = 3,
           bool kRegOptArg = false, bool kDirectScatter = false,
-          int kALdsCapacityBytes = kAStagesArg * BLOCK_M * BLOCK_K>
+          int kALdsCapacityBytes = kAStagesArg * BLOCK_M * BLOCK_K,
+          bool kInt8Combine = false>
 __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -3233,7 +3234,216 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         col_scale[n_frag][3] = cs.w;
     }
 
-    if constexpr (kDirectScatter) {
+    if constexpr (kDirectScatter && kInt8Combine) {
+        // Group-64 symmetric INT8 direct scatter (2 subtiles = 32 rows per band,
+        // halving P2P byte traffic by 46.9% and epilogue barriers by 2x).
+        static_assert(kMSubtiles % 2 == 0 && kNFragments == 4,
+                      "INT8 combine requires even M subtiles and 64 cols/warp");
+        static_assert((BLOCK_N == 768 && NUM_WARPS == 12) ||
+                          (BLOCK_N == 512 && NUM_WARPS == 8),
+                      "INT8 combine expects BN768/12w or BN512/8w");
+        static_assert(N % 64 == 0, "N must divide evenly by group size 64");
+        constexpr int kBandRows = 2 * kMmacRows;  // 32 rows
+        constexpr int kNumBands = kMSubtiles / 2;
+        constexpr int kBandStrideI8 = BLOCK_N + 16;  // 16B-aligned
+        constexpr int kScaleStride = 20;             // >= 16 floats, 16B-aligned
+        static_assert(kALdsCapacityBytes >=
+                          kBandRows * kBandStrideI8 +
+                              kBandRows * kScaleStride * static_cast<int>(sizeof(float)),
+                      "a_lds must hold 32 rows of INT8 + FP32 group scales");
+        constexpr int kRowsPerPass = 16;
+        constexpr int kScatterPasses = kBandRows / kRowsPerPass;  // 2
+        using vec4i = __attribute__((__vector_size__(16))) int32_t;
+        int8_t* const band_lds = reinterpret_cast<int8_t*>(a_lds);
+        float* const scale_lds =
+            reinterpret_cast<float*>(a_lds + kBandRows * kBandStrideI8);
+
+        // Prevent LLVM from hoisting scatter index arithmetic above the L2 K-loop
+        // (keeping extra VGPRs live across the 3-buf B register ring).
+        int scatter_tid = static_cast<int>(math_tid);
+        asm volatile("" : "+v"(scatter_tid));
+        const int s_warp_id = scatter_tid >> 6;
+        const int s_lane_id = scatter_tid & 63;
+
+        int r_off0, c_off0;
+        if constexpr (BLOCK_N == 768 && NUM_WARPS == 12) {
+            r_off0 = (s_warp_id < 8)
+                ? (s_warp_id * 2 + (s_lane_id >> 5))
+                : ((s_warp_id - 8) * 4 + (s_lane_id >> 4));
+            c_off0 = (s_warp_id < 8)
+                ? (s_lane_id & 31)
+                : (32 + (s_lane_id & 15));
+        } else {
+            r_off0 = s_warp_id * 2 + (s_lane_id >> 5);
+            c_off0 = s_lane_id & 31;
+        }
+        const int valid_rows = (valid_m_u < M) ? valid_m_u : M;
+        const int dst_byte_col = n_block_start + c_off0 * 16;
+        const int group_col_base = n_block_start / 64;
+
+        auto epi_barrier = [&]() {
+            if constexpr (kAllWaveBarrier)
+                wait_lgkmcnt0_all_barrier_ht();
+            else
+                wait_lgkmcnt0_subset_barrier_ht(p_bar_count, p_bar_sense, NUM_WARPS);
+        };
+
+        // Drain final K-tile a_lds reads before band 0 writes a_lds.
+        epi_barrier();
+
+        #pragma unroll
+        for (int b = 0; b < kNumBands; ++b) {
+            const int band_row_base = b * kBandRows;
+            #pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int m_loop = b * 2 + sub;
+                const int lds_row = sub * kMmacRows + lane_row;
+                if (full_block_valid || (m_loop * kMmacRows + lane_row < valid_rows)) {
+                    const float row_scale = SMEM_SCALE_ROW(m_loop)[0];
+                    float amax = 0.0f;
+                    #pragma unroll
+                    for (int f = 0; f < kNFragments; ++f) {
+                        #pragma unroll
+                        for (int i = 0; i < kMmacVgprs; ++i) {
+                            const float u = MmaT::to_float(acc[m_loop][f][i]) *
+                                            col_scale[f][i];
+                            amax = fmaxf(amax, fabsf(u));
+                        }
+                    }
+                    // Reduce row amax across the 4 lane_groups holding this row's 64 cols.
+                    amax = fmaxf(amax, __shfl_xor(amax, 16, 64));
+                    amax = fmaxf(amax, __shfl_xor(amax, 32, 64));
+                    const float scale = amax * fabsf(row_scale) * (1.0f / 127.0f);
+                    float inv_u = (amax > 0.0f && row_scale != 0.0f)
+                        ? ((row_scale >= 0.0f ? 127.0f : -127.0f) * __frcp_rn(amax))
+                        : 0.0f;
+                    asm volatile("" : "+v"(inv_u));
+                    if (lane_group == 0) {
+                        scale_lds[lds_row * kScaleStride + warp_id] = scale;
+                    }
+                    #pragma unroll
+                    for (int f = 0; f < kNFragments; ++f) {
+                        const int local_col = warp_id * 64 + f * kMmacCols +
+                                              lane_group * kMmacVgprs;
+                        const int32_t q0 = min(127, max(-127, __float2int_rn(MmaT::to_float(acc[m_loop][f][0]) * col_scale[f][0] * inv_u)));
+                        const int32_t q1 = min(127, max(-127, __float2int_rn(MmaT::to_float(acc[m_loop][f][1]) * col_scale[f][1] * inv_u)));
+                        const int32_t q2 = min(127, max(-127, __float2int_rn(MmaT::to_float(acc[m_loop][f][2]) * col_scale[f][2] * inv_u)));
+                        const int32_t q3 = min(127, max(-127, __float2int_rn(MmaT::to_float(acc[m_loop][f][3]) * col_scale[f][3] * inv_u)));
+                        const uint32_t pk =
+                            (static_cast<uint32_t>(q0) & 0xffu) |
+                            ((static_cast<uint32_t>(q1) & 0xffu) << 8) |
+                            ((static_cast<uint32_t>(q2) & 0xffu) << 16) |
+                            ((static_cast<uint32_t>(q3) & 0xffu) << 24);
+                        *reinterpret_cast<uint32_t*>(
+                            band_lds + lds_row * kBandStrideI8 + local_col) = pk;
+                    }
+                }
+            }
+
+            epi_barrier();
+
+            if (full_block_valid) {
+                vec4i p[kScatterPasses];
+                uint8_t* dst_p[kScatterPasses];
+                #pragma unroll
+                for (int pass = 0; pass < kScatterPasses; ++pass) {
+                    const int r_in_band = r_off0 + pass * kRowsPerPass;
+                    const int r_global = band_row_base + r_in_band;
+                    p[pass] = *reinterpret_cast<const vec4i*>(
+                        band_lds + r_in_band * kBandStrideI8 + c_off0 * 16);
+                    dst_p[pass] = smem_dst_row_ptr[r_global];
+                }
+                #pragma unroll
+                for (int pass = 0; pass < kScatterPasses; ++pass) {
+                    const uint64_t gaddr = reinterpret_cast<uint64_t>(dst_p[pass]) +
+                                           static_cast<uint64_t>(dst_byte_col);
+                    asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                 :: "v"(gaddr), "v"(p[pass]));
+                }
+                if constexpr (BLOCK_N == 768 && NUM_WARPS == 12) {
+                    if (s_warp_id < 2) {
+                        const int s_vec = s_lane_id & 3;
+                        if (s_vec < 3) {
+                            const int s_row = s_warp_id * 16 + (s_lane_id >> 2);
+                            const vec4i sv = *reinterpret_cast<const vec4i*>(
+                                &scale_lds[s_row * kScaleStride + s_vec * 4]);
+                            uint8_t* sp = smem_dst_row_ptr[band_row_base + s_row];
+                            const uint64_t saddr = reinterpret_cast<uint64_t>(sp) +
+                                static_cast<uint64_t>(N) +
+                                static_cast<uint64_t>(group_col_base + s_vec * 4) * 4ull;
+                            asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                         :: "v"(saddr), "v"(sv));
+                        }
+                    }
+                } else {
+                    if (s_warp_id == 0) {
+                        const int s_row = s_lane_id >> 1;
+                        const int s_vec = s_lane_id & 1;
+                        const vec4i sv = *reinterpret_cast<const vec4i*>(
+                            &scale_lds[s_row * kScaleStride + s_vec * 4]);
+                        uint8_t* sp = smem_dst_row_ptr[band_row_base + s_row];
+                        const uint64_t saddr = reinterpret_cast<uint64_t>(sp) +
+                            static_cast<uint64_t>(N) +
+                            static_cast<uint64_t>(group_col_base + s_vec * 4) * 4ull;
+                        asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                     :: "v"(saddr), "v"(sv));
+                    }
+                }
+            } else if (band_row_base < valid_rows) {
+                #pragma unroll
+                for (int pass = 0; pass < kScatterPasses; ++pass) {
+                    const int r_in_band = r_off0 + pass * kRowsPerPass;
+                    const int r_global = band_row_base + r_in_band;
+                    if (r_global < valid_rows) {
+                        const vec4i packed = *reinterpret_cast<const vec4i*>(
+                            band_lds + r_in_band * kBandStrideI8 + c_off0 * 16);
+                        uint8_t* dp = smem_dst_row_ptr[r_global];
+                        const uint64_t gaddr = reinterpret_cast<uint64_t>(dp) +
+                                               static_cast<uint64_t>(dst_byte_col);
+                        asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                     :: "v"(gaddr), "v"(packed));
+                    }
+                }
+                if constexpr (BLOCK_N == 768 && NUM_WARPS == 12) {
+                    if (s_warp_id < 2) {
+                        const int s_vec = s_lane_id & 3;
+                        const int s_row = s_warp_id * 16 + (s_lane_id >> 2);
+                        const int r_global = band_row_base + s_row;
+                        if (s_vec < 3 && r_global < valid_rows) {
+                            const vec4i sv = *reinterpret_cast<const vec4i*>(
+                                &scale_lds[s_row * kScaleStride + s_vec * 4]);
+                            uint8_t* sp = smem_dst_row_ptr[r_global];
+                            const uint64_t saddr = reinterpret_cast<uint64_t>(sp) +
+                                static_cast<uint64_t>(N) +
+                                static_cast<uint64_t>(group_col_base + s_vec * 4) * 4ull;
+                            asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                         :: "v"(saddr), "v"(sv));
+                        }
+                    }
+                } else {
+                    if (s_warp_id == 0) {
+                        const int s_row = s_lane_id >> 1;
+                        const int s_vec = s_lane_id & 1;
+                        const int r_global = band_row_base + s_row;
+                        if (r_global < valid_rows) {
+                            const vec4i sv = *reinterpret_cast<const vec4i*>(
+                                &scale_lds[s_row * kScaleStride + s_vec * 4]);
+                            uint8_t* sp = smem_dst_row_ptr[r_global];
+                            const uint64_t saddr = reinterpret_cast<uint64_t>(sp) +
+                                static_cast<uint64_t>(N) +
+                                static_cast<uint64_t>(group_col_base + s_vec * 4) * 4ull;
+                            asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                         :: "v"(saddr), "v"(sv));
+                        }
+                    }
+                }
+            }
+
+            if (b + 1 < kNumBands) {
+                epi_barrier();
+            }
+        }
+    } else if constexpr (kDirectScatter) {
         // D2 Step 2: Banded SMEM transpose direct scatter via dead a_lds.
         // Uses explicit ds_read_b64 for cached destination row pointers,
         // warp-aligned HSL bursts (zero /96 split-row warps), and issues
