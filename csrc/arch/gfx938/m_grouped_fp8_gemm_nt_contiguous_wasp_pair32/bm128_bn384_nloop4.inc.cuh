@@ -234,19 +234,13 @@ __device__ __forceinline__ void buffer_load_dwordx4_x8_to_lds_soff(
 
 
 __forceinline__ __device__ void buffer_load_i32x4_pair32(
-    const char* base, dword4_t& value, int byte_offset) {
+    buffer_rsrc_t resource, dword4_t& value, uint32_t byte_offset) {
     __builtin_hcu_sched_barrier(0);
-    using intx4 = __attribute__((__vector_size__(4 * sizeof(int)))) int;
-    intx4 resource;
-    *reinterpret_cast<uint64_t*>(&resource) = reinterpret_cast<uint64_t>(base);
-    resource[1] += 0x40800000;
-    resource[2] = 0x80000000;
-    resource[3] = 0x00020000;
     asm volatile(
         "s_nop 2\n\t"
         "buffer_load_dwordx4 %0,%1,%2,0, offen offset:0\n"
-        : "=v"(value), "+v"(byte_offset), "+s"(resource)
-        :
+        : "=v"(value)
+        : "v"(byte_offset), "s"(resource)
         : "memory");
 }
 
@@ -517,36 +511,44 @@ __device__ __forceinline__ void consumer_body(
     };
 
 
+    // Hoist the 64-bit expert address out of the K-stage load loop.
+    buffer_rsrc_t b_resource;
+    const auto* expert_b = reinterpret_cast<const char*>(params.b_ptr)
+        + static_cast<int64_t>(expert_id) * params.n * params.k;
+    *reinterpret_cast<uint64_t*>(&b_resource) = reinterpret_cast<uint64_t>(expert_b);
+    b_resource[1] += 0x40800000;
+    b_resource[2] = 0x80000000;
+    b_resource[3] = 0x00020000;
+
     auto buffer_load_b = [&]<int BUF>(int stage_id) {
         const int load_col_group = pair32_lane_id_after_vgpr_resize() >> 4;
         const int n32_band = bx * (kBlockN / 32) + consumer_id;
         const int64_t tile0 =
-            (static_cast<int64_t>(expert_id) * (params.k / 64) +
-             stage_id * 2) * b_n32_tiles + n32_band;
+            static_cast<int64_t>(stage_id * 2) * b_n32_tiles + n32_band;
         const int64_t row_offset =
             (((tile0 * 2) * 4 + load_col_group) * 16 + row_in_tile) * 16;
         constexpr int kPairStrideBytes = 4 * 16 * 16;
 
         buffer_load_i32x4_pair32(
-            reinterpret_cast<const char*>(params.b_ptr),
+            b_resource,
             b_regs[BUF].d4[0],
-            static_cast<int>(row_offset));
+            static_cast<uint32_t>(row_offset));
         buffer_load_i32x4_pair32(
-            reinterpret_cast<const char*>(params.b_ptr),
+            b_resource,
             b_regs[BUF].d4[1],
-            static_cast<int>(row_offset + kPairStrideBytes));
+            static_cast<uint32_t>(row_offset + kPairStrideBytes));
 
         const int64_t tile1 = tile0 + b_n32_tiles;
         const int64_t row_offset1 =
             (((tile1 * 2) * 4 + load_col_group) * 16 + row_in_tile) * 16;
         buffer_load_i32x4_pair32(
-            reinterpret_cast<const char*>(params.b_ptr),
+            b_resource,
             b_regs[BUF].d4[2],
-            static_cast<int>(row_offset1));
+            static_cast<uint32_t>(row_offset1));
         buffer_load_i32x4_pair32(
-            reinterpret_cast<const char*>(params.b_ptr),
+            b_resource,
             b_regs[BUF].d4[3],
-            static_cast<int>(row_offset1 + kPairStrideBytes));
+            static_cast<uint32_t>(row_offset1 + kPairStrideBytes));
     };
 
 
