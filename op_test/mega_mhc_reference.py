@@ -137,8 +137,10 @@ GFX936_PR_TOKEN_COUNTS = (1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048,
                           4096, 8192, 16384)
 GFX936_EXTRA_TOKEN_COUNTS = (4, 65, 200, 1025, 4160)
 
-#: 官方kernel的非空输入要求H能被1024整除。
-SUPPORTED_HIDDEN_MULTIPLE = 1024
+#: mega_mhc 的 H 契约：32 的倍数，范围 [32, 32768]。
+SUPPORTED_HIDDEN_MULTIPLE = 32
+SUPPORTED_HIDDEN_MIN = 32
+SUPPORTED_HIDDEN_MAX = 32768
 
 
 def enumerate_cases():
@@ -155,8 +157,10 @@ def enumerate_gfx936_cases(hidden: int = GFX936_PR_HIDDEN):
 
 
 def check_hidden(hidden: int) -> None:
-    assert hidden % SUPPORTED_HIDDEN_MULTIPLE == 0, (
-        f'official mega_mhc requires H % {SUPPORTED_HIDDEN_MULTIPLE} == 0, got H={hidden}')
+    assert (SUPPORTED_HIDDEN_MIN <= hidden <= SUPPORTED_HIDDEN_MAX
+            and hidden % SUPPORTED_HIDDEN_MULTIPLE == 0), (
+        f'mega_mhc requires H in [{SUPPORTED_HIDDEN_MIN}, {SUPPORTED_HIDDEN_MAX}] '
+        f'and a multiple of {SUPPORTED_HIDDEN_MULTIPLE}, got H={hidden}')
 
 
 # ---------------------------------------------------------------------------

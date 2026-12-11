@@ -535,6 +535,81 @@ def tf32_hc_prenorm_gemm(
     """
 ```
 
+### mHC（Mega-MHC）
+
+来源：`op_test/test_mega_mhc.py`、`op_test/test_mega_mhc_t1_h64.py`
+
+Mega-MHC 支持 `gfx936` / `gfx938`。`T=0` 不发射 kernel。`fn` 是必需的 FP32 投影权重。
+`fn_packed` 只是可选的预打包加速，不替代 `fn` 的接口契约校验。
+
+#### `mega_mhc`
+
+```python
+def mega_mhc(
+    x: torch.Tensor,                        # [T, H] bf16
+    residual: torch.Tensor,                 # [T, 4, H] bf16
+    shifted_prev_mix,                       # [T, 4, 1] fp32 或 None
+    post_mix: torch.Tensor,                 # [T, 4, 1] fp32
+    comb_res_mix: torch.Tensor,             # [T, 4, 4] fp32
+    fn: torch.Tensor,                       # [24, 4H] fp32，必需
+    mix_scales: torch.Tensor,               # [3] fp32
+    mix_bases: torch.Tensor,                # [24] fp32
+    hc_mult: int,
+    hc_norm_eps: float,
+    hc_pre_eps: float,
+    hc_post_scale: float,
+    sinkhorn_eps: float,
+    num_sinkhorn_iters: int,
+    rmsnorm_weight: torch.Tensor,           # [H] bf16
+    rmsnorm_eps: float,
+    rmsnorm_scale: float,
+    new_residual: torch.Tensor,             # [T, 4, H] bf16 输出
+    new_prev_mix,                           # [T, 4, 1] fp32 输出或 None
+    new_post_mix: torch.Tensor,             # [T, 4, 1] fp32 输出
+    new_comb_res_mix: torch.Tensor,         # [T, 4, 4] fp32 输出
+    y_bf16=None,                            # [T, H] bf16 输出或 None
+    y_fp8=None,                             # [T, H] e4m3fn 输出或 None
+    y_gemm_sf=None,                         # [T, H/128] int32，列主序
+    y_routed_sf=None,                       # [T, H/128] int32，行主序
+    y_shared_sf=None,                       # [T, H/128] int32，共享布局
+    shared_sf_block_m: int = 0,
+    fn_packed=None,                         # mega_mhc_prepare_fn 的返回值
+) -> None:
+```
+
+- 所有输出由调用方预分配，函数返回 `None`。
+- `shifted_prev_mix` 与 `new_prev_mix` 必须成对提供或同为 `None`。
+- `y_bf16` / `y_fp8` 至少提供一个。`y_fp8` 必须同时给出对应的缩放因子。
+- `H` 必须是 32 的倍数且落在 `[32, 32768]`。FP8 输出要求 `H % 256 == 0`。FP8 的 SF 布局约束沿用现有接口。
+- 传入 `fn_packed` 后不再发射打包 kernel，直接使用该缓冲的数据地址。
+
+两种调用方式：
+
+```python
+import deepgemm
+
+# 1) 每次调用在内部打包 Fn。
+deepgemm.mega_mhc(..., fn=fn)
+
+# 2) 同一批权重只 prepare 一次，之后多次复用。
+packed = deepgemm.mega_mhc_prepare_fn(fn)
+deepgemm.mega_mhc(..., fn=fn, fn_packed=packed)
+deepgemm.mega_mhc(..., fn=fn, fn_packed=packed)
+```
+
+#### `mega_mhc_prepare_fn`
+
+```python
+def mega_mhc_prepare_fn(fn: torch.Tensor) -> torch.Tensor:
+    """把 [24, 4H] 的连续 FP32 Fn 打包为形状 (H/32, 4, 3, 64, 2, 4) 的 BF16 缓冲。"""
+```
+
+- 返回与 `fn` 同设备、连续、BF16 的 tensor，总元素数为 `192H`。内部布局是私有约定，调用方应将其视为不透明缓冲。
+- `H` 必须是 32 的倍数且落在 `[32, 32768]`。非法 H 在分配和 kernel 发射之前拒绝。
+- 只在该批权重值、设备或打包格式变化后重新 prepare。跨 stream 使用时由调用方维护依赖与生命周期。
+- 旧版 flat buffer、形状或 dtype 不匹配、非连续、跨设备的 `fn_packed` 都会被拒绝。诊断会提示重新调用 `mega_mhc_prepare_fn`。不要用 `view` / `reshape` 把旧数据解释成新格式。
+- `fn` 可以是基址非 16 B 对齐的连续 offset view。打包按标量读取回退，结果与对齐输入一致。
+
 ## 兼容说明
 
 当前版本保留部分旧接口名称，用于兼容已有框架侧调用；兼容入口集中在 `legacy_compat.py`，不作为新代码推荐用法。新代码建议使用本文档中的统一 GEMM 接口和 `marlin_*_weight` 权重重排接口。旧接口名称仅作兼容保留，后续版本会逐步移除，新增调用不要继续依赖旧名称。
