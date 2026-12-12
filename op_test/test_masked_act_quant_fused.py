@@ -1,4 +1,4 @@
-"""Two-kernel masked GEMM + activation + group-128 quantization regression.
+"""Two-kernel masked GEMM + activation + per-token quantization regression.
 
 Run normally against the built package, or set DEEPGEMM_ACT_QUANT_TEST_EXTENSION_DIR
 for an isolated aicc extension exporting the same six C++ entry points.
@@ -44,6 +44,20 @@ def load_api():
     return types.SimpleNamespace(**scope), extension, types.SimpleNamespace(**packing)
 
 
+def activation_reference(x, kind, alpha, limit):
+    f = torch.nn.functional
+    if kind == 0: return x
+    if kind == 1: return f.silu(x)
+    if kind == 2: return f.gelu(x)
+    if kind == 3: return f.gelu(x, approximate='tanh')
+    gate, up = x.chunk(2, dim=-1)
+    if kind == 4: return f.silu(gate) * up
+    if kind == 5: return f.gelu(gate) * up
+    if kind == 6: return f.silu(gate).clamp(max=limit) * up.clamp(-limit, limit)
+    gate = gate.clamp(max=limit)
+    return gate * torch.sigmoid(alpha * gate) * (up.clamp(-limit, limit) + 1)
+
+
 def run_case(api, op, packing, kind, mode, m, n, k, counts):
     e = len(counts)
     dtype = torch.int8 if kind == 'int8' else torch.float8_e4m3fn
@@ -66,6 +80,8 @@ def run_case(api, op, packing, kind, mode, m, n, k, counts):
     if kind == 'w4a8':
         sb /= 16
     mask = torch.tensor(counts, device='cuda', dtype=torch.int32)
+    gemm_ref = (torch.bmm(a.float(), weight.float().transpose(1, 2)) * sa *
+                sb.transpose(1, 2) * (16 if kind == 'w4a8' else 1)).bfloat16().float()
     old = getattr(op, f'm_grouped_{kind}_gemm_nt_masked_act_fused')
     new = getattr(api, f'm_grouped_{kind}_gemm_nt_masked_act_quant_fused')
     for activation_id, activation in enumerate(ACTIVATIONS):
@@ -74,17 +90,20 @@ def run_case(api, op, packing, kind, mode, m, n, k, counts):
         workspace = torch.full(shape, float('nan'), dtype=torch.bfloat16, device='cuda')
         ref = torch.full_like(workspace, float('nan'))
         output = torch.full(shape, -11., device='cuda').to(dtype)
-        scales = torch.full((e, m, columns // 128), -1., device='cuda')
+        scales = torch.full((e, m, 1), -1., device='cuda')
         params = {'alpha': 1.7, 'limit': .2} if activation_id == 7 else (
             {'limit': .2} if activation_id == 6 else None)
         old(a, packed, sa, sb, mask, ref, False, None, mode, activation_id, 1.7, .2)
+        expected_act = activation_reference(gemm_ref, activation_id, 1.7, .2).bfloat16()
+        for ex, count in enumerate(counts):
+            torch.testing.assert_close(ref[ex, :count], expected_act[ex, :count], rtol=.03, atol=.01)
         result = new((a, sa), (packed, sb), (output, scales), mask, max(counts),
                      config={'MODE': mode}, workspace=workspace,
                      activation=activation, activation_params=params)
         assert result == ((128, n // 256) if mode == 1001 else (64, 2 * (n // 256)))
         for ex, count in enumerate(counts):
             torch.testing.assert_close(workspace[ex, :count], ref[ex, :count], rtol=0, atol=0)
-            grouped = ref[ex, :count].float().reshape(count, columns // 128, 128)
+            grouped = ref[ex, :count].float().reshape(count, 1, columns)
             qmax = 127 if kind == 'int8' else 448
             expected_scale = grouped.abs().amax(-1).clamp_min(1e-4) / qmax
             expected = (grouped / expected_scale.unsqueeze(-1)).clamp(-qmax, qmax)
@@ -119,6 +138,16 @@ def run_case(api, op, packing, kind, mode, m, n, k, counts):
                 pass
             else:
                 raise AssertionError('invalid scale shape must be rejected')
+        # Act-only overlap uses M128 slots for BM128 and M64 slots for BM32.
+        batch, threshold = result
+        signal = torch.zeros(e, (m + batch - 1) // batch, device='cuda', dtype=torch.int32)
+        notified = torch.full_like(ref, float('nan'))
+        old(a, packed, sa, sb, mask, notified, True, signal, mode, activation_id, 1.7, .2)
+        torch.testing.assert_close(notified, ref, rtol=0, atol=0, equal_nan=True)
+        expected_signal = torch.zeros_like(signal)
+        for ex, count in enumerate(counts):
+            expected_signal[ex, :(count + batch - 1) // batch] = threshold
+        torch.testing.assert_close(signal, expected_signal, rtol=0, atol=0)
         print('PASS', kind, mode, m, n, k, activation, counts, flush=True)
     return a, packed, sa, sb, mask, workspace, output, scales
 
@@ -127,9 +156,15 @@ def main():
     torch.manual_seed(20261204)
     api, op, packing = load_api()
     for kind in ('fp8', 'int8', 'w4a8'):
-        for mode in ((1001, 1002) if kind == 'fp8' else (1002,)):
+        for mode in (1001, 1002):
             for m, n, k, counts in ((65, 512, 128, [0, 1, 65]), (17, 256, 384, [9, 17])):
                 args = run_case(api, op, packing, kind, mode, m, n, k, counts)
+            if mode == 1001:
+                # All eight M16 dispatch arms, loader-wave boundaries and a
+                # second/third persistent M128 tile; odd/even K pipelines.
+                for i, m in enumerate((1, 33, 49, 81, 97, 113, 128, 129, 257)):
+                    run_case(api, op, packing, kind, mode, m, 512,
+                             (128, 256, 384, 768, 896)[i % 5], [0, max(1, m - 7), m])
             # Check the promised two-kernel sequence independently of Python allocations.
             new = getattr(api, f'm_grouped_{kind}_gemm_nt_masked_act_quant_fused')
             a, packed, sa, sb, mask, workspace, output, scales = args
@@ -148,4 +183,5 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    with torch.cuda.stream(torch.cuda.Stream()):
+        main()

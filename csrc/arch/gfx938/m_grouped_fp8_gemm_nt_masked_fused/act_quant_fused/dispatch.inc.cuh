@@ -5,6 +5,7 @@ std::tuple<int64_t, int64_t> m_grouped_fp8_gemm_nt_masked_act_quant_fused(
     torch::Tensor b_scale, torch::Tensor masked_m, torch::Tensor workspace,
     torch::Tensor output, torch::Tensor output_scale, int64_t mode,
     int64_t activation_type, double alpha, double limit) {
+    const c10::DeviceGuard guard(input.device());
     ::deepgemm::masked_act_quant::validate(workspace, masked_m, output, output_scale, false);
     auto result = ::gfx938::m_grouped_fp8_gemm_nt_masked_act_fused::m_grouped_fp8_gemm_nt_masked_act_fused(
         input, b_qweight, a_scale, b_scale, masked_m, workspace,

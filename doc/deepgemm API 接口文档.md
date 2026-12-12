@@ -421,7 +421,9 @@ N 为激活前 GEMM 宽度。gated 类型按前 N/2 列 gate、后 N/2 列 up �
 
 mode `1001` 使用 BM128，返回 `(128, ceil_div(N,256))`；mode `1002` 使用 BM32，返回 `(64, 2*ceil_div(N,256))`。signal 必须在最终激活结果写回后通知。BM32 的 64 行通知和尾批补齐规则与 pair32_v2 一致，且保留最多 64 experts、K>0 的限制。N 必须为 256 的倍数，K 必须为 128 的倍数。
 
-省略 `config['MODE']` 时复用 `hipc_pair32_v2` 的选型表，以激活前 N 查询；该选型表并未单独为融合激活调优。C++ host 按激活类型分发到模板实例，GPU GEMM 主循环中没有运行时激活类型分支。
+INT8、W4A8 的 `act_fused` 和 `act_quant_fused` 也支持显式 `config={"MODE": 1001}` 选择 BM128，默认仍为 BM32（1002）。BM128 的 signal 形状为 `[E, ceil_div(M,128)]`，每个有效 M128 批次的终值为 `ceil_div(N,256)`。BM128 使用 32 KiB LDS：A 双缓冲结束后复用为 scale，scale 读入寄存器并经过 barrier 后再复用为 BF16 up 暂存。INT8 权重使用 pair32 打包；W4A8 使用 HIPC 打包，`b_scale` 仍需除以 16。
+
+FP8 省略 `config['MODE']` 时复用 `hipc_pair32_v2` 的选型表，以激活前 N 查询；该选型表并未单独为融合激活调优。C++ host 按激活类型分发到模板实例，GPU GEMM 主循环中没有运行时激活类型分支。
 
 ### overlap特性
 
@@ -862,7 +864,7 @@ python3 -m pytest -q op_test/test_mqa_logits.py
 `m_grouped_fp8_gemm_nt_masked_act_quant_fused`、
 `m_grouped_int8_gemm_nt_masked_act_quant_fused`。第一个 kernel 执行现有
 GEMM + activation 并写入 BF16 workspace；第二个 kernel 在同一 stream
-对有效行按连续 128 列分组动态量化。GEMM 中间结果及 activation 输出沿用
+对有效行按 token（整行全部 D 列）动态量化。GEMM 中间结果及 activation 输出沿用
 `act_fused` 的 BF16 舍入规则，权重打包和输入 scale 约定也保持一致。
 
 ```python
@@ -876,11 +878,11 @@ batch_m, threshold = deepgemm.m_grouped_fp8_gemm_nt_masked_act_quant_fused(
 ```
 
 - `q` 为连续 `[E,M,D]`：FP8/W4A8 算子输出 `torch.float8_e4m3fn`，INT8 算子输出 `torch.int8`。
-- `q_scale` 为连续 FP32 `[E,M,ceil(D/128)]`，反量化为 `q * q_scale`。
-- 每组 scale 为 `max(absmax, 1e-4) / qmax`，FP8 的 qmax 为 448，INT8 为 127；INT8 使用最近偶数舍入。
+- `q_scale` 为连续 FP32 `[E,M,1]`，反量化为 `q * q_scale`。
+- 每个 token 的 scale 为 `max(absmax, 1e-4) / qmax`，FP8 的 qmax 为 448，INT8 为 127；INT8 使用最近偶数舍入。
 - `bf16_workspace` 为连续 BF16 `[E,M,D]`，与输出位于同一设备。仅有效行被写入，mask 外的 workspace、q、q_scale 保持原值。
 - 支持原有八种 activation 及其参数。门控激活的 GEMM 输出列数为 `2D`。
-- FP8 支持 MODE 1001/1002；INT8、W4A8 支持 MODE 1002。架构范围沿用对应 `act_fused`。
+- FP8、INT8、W4A8 均支持 MODE 1001（BM128）和 MODE 1002（BM32）。架构范围沿用对应 `act_fused`。
 - 首版不支持 overlap：`enable_overlap` 必须为 False，`signal` 必须为 None；返回值是 GEMM 调度信息，不表示可用于量化输出的 overlap 通知。
 
 源码入口统一为 `m_grouped_{fp8,int8,w4a8}_gemm_nt_masked_fused.cu`，
