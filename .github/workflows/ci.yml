@@ -13,6 +13,8 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
+  checks: read
 
 concurrency:
   # Fork pull_request events and unrelated labels must not cancel an approved run.
@@ -35,7 +37,7 @@ jobs:
        github.event.pull_request.head.repo.full_name != github.repository &&
        github.event.label.name == 'run-hygon-ci')
     runs-on: hygon-cpu
-    timeout-minutes: 5
+    timeout-minutes: 20
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}
     steps:
@@ -89,7 +91,7 @@ jobs:
     name: Build wheel (torch ${{ matrix.torch }})
     needs: authorize
     runs-on: hygon-build
-    timeout-minutes: 180
+    timeout-minutes: 360
     container:
       image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ vars.DTK_VERSION }}-rockylinux8.6-py${{ vars.PY_VERSION }}
       options: --volume /opt/hyhal:/opt/hyhal:ro
@@ -308,7 +310,7 @@ jobs:
     needs: [authorize, build, test]
     if: ${{ !cancelled() && needs.authorize.result != 'skipped' }}
     runs-on: hygon-cpu
-    timeout-minutes: 5
+    timeout-minutes: 20
     steps:
       - name: Require authorization, builds and tests to pass
         shell: bash

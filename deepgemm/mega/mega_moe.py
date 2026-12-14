@@ -34,20 +34,21 @@ except ImportError:
 _MEGA_SUPPORTED_ARCHS = ("gfx938", "gfx936")
 
 
-def _mega_arch_supported() -> bool:
+def _mega_arch_supported(supported_archs=_MEGA_SUPPORTED_ARCHS) -> bool:
     if not _is_hip_backend() or not torch.cuda.is_available():
         return False
     arch = getattr(
         torch.cuda.get_device_properties(torch.cuda.current_device()),
         "gcnArchName", "") or ""
-    return arch.split(":")[0].strip() in _MEGA_SUPPORTED_ARCHS
+    return arch.split(":")[0].strip() in supported_archs
 
 
-def _require_mega_support() -> None:
-    if not _MEGA_EXT_AVAILABLE or not _mega_arch_supported():
+def _require_mega_support(mode: str) -> None:
+    archs = ("gfx938",) if mode == "wfp4a8" else _MEGA_SUPPORTED_ARCHS
+    if not _MEGA_EXT_AVAILABLE or not _mega_arch_supported(archs):
         raise RuntimeError(
-            "deepgemm.mega (MegaMoE) is not supported on this platform: "
-            "the fused kernels are only built for HCU gfx938 / gfx936."
+            f"deepgemm.mega (MegaMoE) mode={mode!r} is not supported on this platform. "
+            f"The fused kernels for this mode require HCU {' / '.join(archs)}."
         )
 
 
@@ -323,32 +324,41 @@ class SymmBuffer:
         _w4a8_hang_fix_slot: bool = False,
     ):
         self._w4a8_hang_fix = None
-        _require_mega_support()
+        _require_mega_support(mode)
         if not _is_hip_backend():
             raise RuntimeError("deepgemm.mega is the HIP/HCU MegaMoE package")
         peer_memory_mode = _peer_memory_mode(peer_memory_mode)
         if peer_memory_mode == _PEER_MEMORY_FABRIC:
             _require_fabric_support()
         use_fabric = peer_memory_mode == _PEER_MEMORY_FABRIC
-        if mode not in ("w8a8", "w4a8"):
-            raise ValueError(f"mode must be 'w8a8' or 'w4a8', got {mode!r}")
-        if mode == "w4a8":
-            if not hasattr(_C, "get_symm_buffer_size_for_w4a8_mega_moe"):
-                raise RuntimeError(
-                    "W4A8 MegaMoE is not in this build. Rebuild without "
-                    "DG_MEGA_BUILD_W4A8=0."
-                )
+        if mode not in ("w8a8", "w4a8", "wfp4a8"):
+            raise ValueError(f"mode must be 'w8a8', 'w4a8', or 'wfp4a8', got {mode!r}")
+        if mode in ("w4a8", "wfp4a8"):
+            if mode == "wfp4a8":
+                get_symm_buffer_size = getattr(_C, "get_symm_buffer_size_for_wfp4a8_mega_moe", None)
+                if get_symm_buffer_size is None or not hasattr(_C, "wfp4a8_mega_moe"):
+                    raise RuntimeError(
+                        "WFP4A8 MegaMoE is not in this build. Rebuild without "
+                        "DG_MEGA_BUILD_WFP4A8=0."
+                    )
+            else:
+                get_symm_buffer_size = getattr(_C, "get_symm_buffer_size_for_w4a8_mega_moe", None)
+                if get_symm_buffer_size is None:
+                    raise RuntimeError(
+                        "W4A8 MegaMoE is not in this build. Rebuild without "
+                        "DG_MEGA_BUILD_W4A8=0."
+                    )
             supported = (hidden, intermediate_hidden) in ((5120, 2304), (6144, 2048))
             if not supported:
                 raise ValueError(
-                    "W4A8 MegaMoE supports (hidden=5120, intermediate_hidden=2304) "
+                    f"{mode.upper()} MegaMoE supports (hidden=5120, intermediate_hidden=2304) "
                     "and (hidden=6144, intermediate_hidden=2048), got "
                     f"{hidden}/{intermediate_hidden}"
                 )
 
         self.mode = mode
-        # Framework-side W4A8 entry points read ``quant_mode`` on the buffer.
-        self.quant_mode = "w4a8" if mode == "w4a8" else "fp8"
+        # Framework-side W4A8/WFP4A8 entry points read ``quant_mode`` on the buffer.
+        self.quant_mode = mode if mode in ("w4a8", "wfp4a8") else "fp8"
         self.group = group
         self.num_experts = num_experts
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
@@ -384,16 +394,15 @@ class SymmBuffer:
         # 1. Compute buffer sizes
         #    ipc_bytes: uncached for P2P regions
         #    local_bytes: regular hipMalloc (with L2 cache) for GEMM staging
-        if mode == "w4a8":
-            ipc_bytes, local_bytes, slice_fn = \
-                _C.get_symm_buffer_size_for_w4a8_mega_moe(
-                    group.size(),
-                    num_experts,
-                    num_max_tokens_per_rank,
-                    num_topk,
-                    hidden,
-                    intermediate_hidden,
-                )
+        if mode in ("w4a8", "wfp4a8"):
+            ipc_bytes, local_bytes, slice_fn = get_symm_buffer_size(
+                group.size(),
+                num_experts,
+                num_max_tokens_per_rank,
+                num_topk,
+                hidden,
+                intermediate_hidden,
+            )
         else:
             ipc_bytes, local_bytes, slice_fn = _C.get_symm_buffer_size_for_mega_moe(
                 group.size(),
@@ -486,7 +495,7 @@ class SymmBuffer:
         # W4A8 additionally exposes the L1 topk-weight scratch and the two
         # non-P2P staging areas its layout carries (BF16 L1 output for the
         # BM<64 split path, and the per-token L2 output anchor).
-        if mode == "w4a8":
+        if mode in ("w4a8", "wfp4a8"):
             (self.l1_topk_weights,
              self.l1_output,
              self.l2_output) = slices[8:11]
@@ -570,16 +579,16 @@ def get_symm_buffer_for_mega_moe(
     the pooled-row upper bound stay aligned with the 64-row expert segments.
     """
     if quant_mode is not None:
-        if quant_mode not in ("w4a8", "fp8", "w8a8"):
+        if quant_mode not in ("w4a8", "wfp4a8", "fp8", "w8a8"):
             raise ValueError(f"unsupported quant_mode={quant_mode!r}")
-        mapped = "w4a8" if quant_mode == "w4a8" else "w8a8"
+        mapped = quant_mode if quant_mode in ("w4a8", "wfp4a8") else "w8a8"
         if "mode" in kwargs and kwargs["mode"] != mapped:
             raise ValueError(
                 f"quant_mode={quant_mode!r} conflicts with mode={kwargs['mode']!r}"
             )
         kwargs["mode"] = mapped
     mode = kwargs.get("mode", "w8a8")
-    if mode == "w4a8":
+    if mode in ("w4a8", "wfp4a8"):
         num_max_tokens_per_rank = ((int(num_max_tokens_per_rank) + 63) // 64) * 64
     return SymmBuffer(
         group,
@@ -803,14 +812,54 @@ def transform_weights_for_mega_moe(
     ``mode="w4a8"`` switches to the W4A8 pack (u4 -> HIPC N32, no Marlin w6)
     and returns the same ``((w, sf), (w, sf))`` shape.
 
+    WFP4A8 on gfx938 defaults to BF8 Packed8 for V4.1 and V4.2 with TILE256.
+    Two trailing singleton dimensions identify the format.
+    ``DG_EXPERIMENT_WFP4A8_PACKED8=0`` selects HIPC N32 for comparisons.
+
     Returns:
       ``((l1_w, l1_sf), (l2_w, l2_sf))`` for tuple inputs, or
       ``(l1_w, l2_w)`` for bare-tensor inputs.
     """
-    if mode == "w4a8":
-        return _transform_w4a8_weights_for_mega_moe(l1_weights, l2_weights, tile256)
+    if mode in ("w4a8", "wfp4a8"):
+        packed = _transform_w4a8_weights_for_mega_moe(l1_weights, l2_weights, tile256)
+        if mode != "wfp4a8" or not tile256:
+            return packed
+        packed8 = os.environ.get("DG_EXPERIMENT_WFP4A8_PACKED8")
+        if packed8 == "0":
+            return packed
+
+        l1_packed, l2_packed = (entry[0] if isinstance(entry, tuple) else entry for entry in packed)
+        weight_shapes = (tuple(l1_packed.shape[1:]), tuple(l2_packed.shape[1:]))
+        if (weight_shapes not in (((4608, 2560), (5120, 1152)), ((4096, 3072), (6144, 1024)))
+                or not l1_packed.is_cuda or l2_packed.device != l1_packed.device):
+            return packed
+        props = torch.cuda.get_device_properties(l1_packed.device)
+        if getattr(props, "gcnArchName", "").split(":", 1)[0] != "gfx938":
+            return packed
+
+        def pack8(entry):
+            weight = entry[0] if isinstance(entry, tuple) else entry
+            for chunk in weight.view(torch.uint8):
+                # Each original dword stores k0..3 in its high nibbles
+                # and k4..7 in its low nibbles.
+                paired = chunk.view(-1, 4)
+                first = ((paired & 0x70) >> 3) | (paired & 0x80)
+                first = first.masked_fill(first == 0x80, 0)
+                second = (
+                    ((paired & 0x01) << 6)
+                    | ((paired & 0x02) << 4)
+                    | ((paired & 0x04) << 2)
+                    | ((paired & 0x08) >> 3)
+                )
+                second = second.masked_fill(second == 0x01, 0)
+                # Reversing the second dword also reverses its bytes.
+                paired.copy_(first | second.flip(-1))
+            weight = weight.unsqueeze(-1).unsqueeze(-1)
+            return (weight, entry[1]) if isinstance(entry, tuple) else weight
+
+        return pack8(packed[0]), pack8(packed[1])
     if mode != "w8a8":
-        raise ValueError(f"mode must be 'w8a8' or 'w4a8', got {mode!r}")
+        raise ValueError(f"mode must be 'w8a8', 'w4a8', or 'wfp4a8', got {mode!r}")
 
     l1_sf = l2_sf = None
     if isinstance(l1_weights, tuple):
@@ -1037,6 +1086,73 @@ def _w4a8_mega_moe(
     )
 
 
+def _wfp4a8_mega_moe(
+    y: torch.Tensor,
+    l1_weights,
+    l2_weights,
+    sym_buffer: "SymmBuffer",
+    activation_clamp: float,
+    fast_math: bool,
+    is_int8: bool,
+    l1_weights_sf: Optional[torch.Tensor],
+    l2_weights_sf: Optional[torch.Tensor],
+    num_experts: Optional[int],
+    num_topk: Optional[int],
+):
+    """WFP4A8 (FP4 E2M1 weights, FP8 E4M3 activations) arm of fp8_mega_moe.
+
+    Consumes HIPC N32 + TILE256 packed weights and raw per-output-channel
+    FP32 scales. BF8 Packed8 has two trailing singleton dimensions.
+    """
+    if not hasattr(_C, "wfp4a8_mega_moe"):
+        raise RuntimeError(
+            "WFP4A8 MegaMoE is not in this build. Rebuild without "
+            "DG_MEGA_BUILD_WFP4A8=0."
+        )
+    if getattr(sym_buffer, "mode", "w8a8") != "wfp4a8":
+        raise RuntimeError(
+            "WFP4A8 launch needs a SymmBuffer created with mode='wfp4a8'."
+        )
+    if is_int8:
+        raise ValueError(
+            "mode='wfp4a8' uses FP8 E4M3 activations with FP4 weights; do not pass is_int8=True"
+        )
+
+    if isinstance(l1_weights, tuple):
+        l1_weights, l1_weights_sf = l1_weights
+    if isinstance(l2_weights, tuple):
+        l2_weights, l2_weights_sf = l2_weights
+    if num_experts is None:
+        num_experts = sym_buffer.num_experts
+    if num_topk is None:
+        num_topk = sym_buffer.num_topk
+    if l1_weights_sf is None or l2_weights_sf is None:
+        raise ValueError(
+            "weight scales required: pass (w, sf) tuples or *_sf kwargs"
+        )
+    if (getattr(l1_weights, "_megamoe_experimental_repacked", False)
+            or getattr(l2_weights, "_megamoe_experimental_repacked", False)):
+        raise ValueError("Old experimental packed8 weights must be repacked from the original FP4 codes")
+
+    _C.wfp4a8_mega_moe(
+        y,
+        l1_weights,
+        l2_weights,
+        l1_weights_sf,
+        l2_weights_sf,
+        sym_buffer.buffer,
+        sym_buffer.local_buffer,
+        sym_buffer.handle.buffer_ptrs,
+        sym_buffer.handle.signal_ptrs,
+        sym_buffer.group.rank(),
+        sym_buffer.num_max_tokens_per_rank,
+        num_experts,
+        num_topk,
+        activation_clamp,
+        fast_math,
+    )
+
+
 def fp8_mega_moe(
     y: torch.Tensor,                    # [num_tokens, hidden] BF16 output
     l1_weights,                         # (w6, sf) tuple or bare w6 tensor
@@ -1106,8 +1222,15 @@ def fp8_mega_moe(
             is_int8, l1_weights_sf, l2_weights_sf, num_experts, num_topk,
         )
         return
+    if mode == "wfp4a8":
+        _wfp4a8_mega_moe(
+            y, l1_weights, l2_weights, sym_buffer,
+            activation_clamp, fast_math,
+            is_int8, l1_weights_sf, l2_weights_sf, num_experts, num_topk,
+        )
+        return
     if mode != "w8a8":
-        raise ValueError(f"mode must be 'w8a8' or 'w4a8', got {mode!r}")
+        raise ValueError(f"mode must be 'w8a8', 'w4a8', or 'wfp4a8', got {mode!r}")
 
     if isinstance(l1_weights, tuple):
         l1_weights, l1_weights_sf = l1_weights
@@ -1231,8 +1354,30 @@ def mega_moe_preprocess(
             int(num_tokens),
         )
         return
+    if mode == "wfp4a8":
+        if not hasattr(_C, "mega_moe_preprocess_fp8"):
+            raise RuntimeError(
+                "WFP4A8 MegaMoE is not in this build. Rebuild without "
+                "DG_MEGA_BUILD_WFP4A8=0."
+            )
+        if getattr(sym_buffer, "mode", "w8a8") != "wfp4a8":
+            raise RuntimeError(
+                "mega_moe_preprocess(mode='wfp4a8') needs a SymmBuffer created "
+                "with mode='wfp4a8'."
+            )
+        _C.mega_moe_preprocess_fp8(
+            x_bf16,
+            topk_idx,
+            topk_weights,
+            sym_buffer.x,
+            sym_buffer.x_sf,
+            sym_buffer.topk_idx,
+            sym_buffer.topk_weights,
+            int(num_tokens),
+        )
+        return
     if mode != "w8a8":
-        raise ValueError(f"mode must be 'w8a8' or 'w4a8', got {mode!r}")
+        raise ValueError(f"mode must be 'w8a8', 'w4a8', or 'wfp4a8', got {mode!r}")
 
     rows = int(num_tokens)
     _C.mega_moe_preprocess(

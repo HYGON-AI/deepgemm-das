@@ -70,7 +70,7 @@ python3 -m pytest -q op_test/test_mqa_logits.py
 - `mega_mhc` / `mega_mhc_prepare_fn`：mHC 融合计算与可选 Fn 预打包。prepare 返回的缓冲可以在同一批权重的多次调用间复用。`fn` 仍是必需入参。参数见 [Python 接口](deepgemm/mega_mhc.py) 与 [API 文档](<doc/deepgemm API 接口文档.md>)。
 - `deepgemm.mega`：提供对称缓冲区、权重准备与融合 MoE 接口，包含 FP8、INT8、W4A8 路径。通信、架构及多卡测试要求见 [MegaMoE 文档](megamoe/README.md)。
 
-详细算子参数与调用示例见 [API 文档](<doc/deepgemm API 接口文档.md>)；算子注册说明见 [算子注册文档](<doc/deepgemm 算子注册.md>)。
+详细算子参数与调用示例见 [API 文档](<doc/deepgemm API 接口文档.md>)。
 
 ## 发布说明
 

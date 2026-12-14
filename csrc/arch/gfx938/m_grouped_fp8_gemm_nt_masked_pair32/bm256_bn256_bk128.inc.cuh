@@ -444,7 +444,7 @@ void launch(torch::Tensor inputs, torch::Tensor packed_b,
         signal_ptr = reinterpret_cast<int32_t*>(signal.data_ptr());
     }
     int blocks_per_cu = 1;
-    if (const char* env = std::getenv("W8A8_INT8_MASKED_BLOCKS_PER_CU")) {
+    if (const char* env = std::getenv("W8A8_MASKED_BLOCKS_PER_CU")) {
         const int parsed = std::atoi(env);
         if (parsed > 0) {
             blocks_per_cu = parsed;

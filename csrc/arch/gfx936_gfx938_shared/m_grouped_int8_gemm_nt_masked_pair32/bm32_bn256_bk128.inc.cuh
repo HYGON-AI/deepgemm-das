@@ -66,22 +66,6 @@ struct Params {
     bool enable_overlap;
 };
 
-// Issue all four packed-pair exchanges; the caller waits before using them.
-__device__ __forceinline__ void ds_bpermute_bf16x8(int source_byte_index, bf16x8& bits) {
-    using packed_pairs = uint32_t __attribute__((ext_vector_type(4)));
-    const packed_pairs input = __builtin_bit_cast(packed_pairs, bits);
-    packed_pairs shuffled;
-    asm volatile("ds_bpermute_b32 %0, %4, %5\n\t"
-                 "ds_bpermute_b32 %1, %4, %6\n\t"
-                 "ds_bpermute_b32 %2, %4, %7\n\t"
-                 "ds_bpermute_b32 %3, %4, %8\n\t"
-                 : "=&v"(shuffled[0]), "=&v"(shuffled[1]),
-                   "=&v"(shuffled[2]), "=&v"(shuffled[3])
-                 : "v"(source_byte_index), "v"(input[0]), "v"(input[1]),
-                   "v"(input[2]), "v"(input[3]));
-    bits = __builtin_bit_cast(bf16x8, shuffled);
-}
-
 __device__ __forceinline__ void block_barrier() {
     __builtin_hcu_sched_barrier(0);
     asm volatile("s_barrier\n" ::: "memory");
@@ -115,28 +99,21 @@ __device__ __forceinline__ uint32x4 buffer_resource(const void* pointer,
                     size_bytes, 0x00020000u};
 }
 
+// Fixed lane address is hoisted out of the K loop; round offsets use SGPRs.
 __device__ __forceinline__ void load_a_stage(
-    int8_t* shared, const uint32x4& resource, int producer_id,
-    int lane_id, int size_k, int stage_id, int valid_rows) {
-  // Materialize loader addresses at the use site, not across the persistent loop.
-  asm volatile("" : "+s"(producer_id));
-  const int row_group = lane_id >> 3;
-  const int k_panel = ((lane_id & 7) ^ row_group) * 16;
-  const int stage_offset = (stage_id & 1) * kAStageBytes;
-  const int producer_row = producer_id * kProducerRows;
+    int8_t* shared, const uint32x4& resource,
+    const uint32_t (&lane_offsets)[kProducerRows / 8], int stage_id, int valid_rows) {
+  const uint32_t stage_offset = (stage_id & 1) * kAStageBytes;
 #pragma unroll
   for (int panel = 0; panel < kProducerRows / 8; ++panel) {
-    // Uniform per-wave bound: do not issue loads for wholly invalid panels.
-    if (producer_row + panel * 8 >= valid_rows) break;
-    const int global_offset =
-        (producer_row + row_group + panel * 8) * size_k +
-        stage_id * kBlockK + k_panel;
-    int8_t* destination = shared + stage_offset + producer_id * kASlabBytes +
-                          panel * 1024;
-    __builtin_hcu_raw_buffer_load_lds(
-        resource,
-        (__attribute__((address_space(3))) int*)destination,
-        16, global_offset, 0, 0, 0);
+    if (panel * 8 >= valid_rows) break;
+    const uint32_t scalar_offset = static_cast<uint32_t>(stage_id) * kBlockK;
+    const uint32_t destination = static_cast<uint32_t>(
+        reinterpret_cast<uintptr_t>(shared)) + stage_offset + panel * 1024;
+    asm volatile("s_mov_b32 m0, %0\n\t"
+                 "buffer_load_dwordx4 %1, %2, %3 offen lds\n"
+                 :: "s"(destination), "v"(lane_offsets[panel]), "s"(resource),
+                    "s"(scalar_offset) : "memory");
   }
 }
 
@@ -151,17 +128,13 @@ __device__ __forceinline__ void read_a_half(uint32_t base, Int8Fragment (&fragme
   }
 }
 
+// Lane swizzle and N32/K64 strides are prepared once per tile.
 __device__ __forceinline__ void load_b_packet(
-    BPacket& packet, const uint32x4& resource, int stage_id,
-    int size_n, int consumer_id, int col_base, int lane_id) {
-  // Keep packet index intermediates local to this load.
-  asm volatile("" : "+s"(size_n), "+s"(consumer_id), "+s"(col_base));
-  const int n32_count = static_cast<uint32_t>(size_n) / 32;
-  const int n32_band = static_cast<uint32_t>(col_base) / 32 + consumer_id;
-  const uint32_t lane_offset = lane_id * 16;
+    BPacket& packet, const uint32x4& resource, uint32_t lane_offset,
+    uint32_t stage_offset, uint32_t half_stride) {
 #pragma unroll
   for (int half = 0; half < 2; ++half) {
-    const uint32_t scalar_offset = ((stage_id*2+half)*n32_count+n32_band)*2048;
+    const uint32_t scalar_offset = stage_offset + half * half_stride;
     asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:0\n"
                  : "=v"(packet.fragment[half*2].words)
                  : "v"(lane_offset), "s"(resource), "s"(scalar_offset) : "memory");
@@ -208,8 +181,7 @@ __device__ __forceinline__ int output_column(int col_base, int tile_col) {
     return col_base + tile_col;
 }
 
-// Scale in accumulator-owner lanes, then permute for contiguous BF16 stores.
-// Keep all lanes in the exchange and mask only the original source/store paths.
+// Direct accumulator-owner stores; lanes 0/16/32/48 share one row.
 template <int kActiveM>
 __device__ __forceinline__ void pair32_writeback_bf16(
     const Params& params, int expert, int row_base, int col_base,
@@ -218,20 +190,27 @@ __device__ __forceinline__ void pair32_writeback_bf16(
     const int row_in_tile = lane_id & 15;
     const int col_group = lane_id >> 4;
     const int local_col = consumer_id * 32 + col_group * 8;
+    const int64_t tile_base =
+        (static_cast<int64_t>(expert) * params.size_m + row_base) * params.size_n + col_base;
+    const uint64_t address = reinterpret_cast<uint64_t>(params.output + tile_base);
+    uint32x4 output_resource{static_cast<uint32_t>(address),
+        static_cast<uint32_t>(address >> 32), 0xffffffffu, 0x00020000u};
+    const uint32_t stride = static_cast<uint32_t>(params.size_n) * sizeof(uint16_t);
+    // Match make_buffer_rsrc<true>: byte stride encoded in descriptor word 1.
+    output_resource[1] |= (1u << 30) | ((stride & 0x3fffu) << 16);
+    // Retain a 64-bit store fallback for extreme row strides.
+    const bool use_buffer = static_cast<uint64_t>(kBlockM) * stride <= 0xffffffffull;
     float weight_scales[8];
     #pragma unroll
     for (int column = 0; column < 8; ++column) {
         weight_scales[column] = scales[kBlockM + local_col + column];
     }
-    const int read_row = lane_id >> 2;
-    const int read_group = lane_id & 3;
-    const int source_byte_index = (read_row + 16 * read_group) * 4;
     #pragma unroll
     for (int subtile = 0; subtile < kActiveM; ++subtile) {
         const int local_row = subtile * 16 + row_in_tile;
-        bf16x8 result = {};
         if (local_row < valid_rows) {
             const float row_scale = scales[local_row];
+            bf16x8 result;
             #pragma unroll
             for (int column = 0; column < 4; ++column) {
                 result[column * 2] = bf16_bits(
@@ -239,20 +218,15 @@ __device__ __forceinline__ void pair32_writeback_bf16(
                 result[column * 2 + 1] = bf16_bits(
                     static_cast<float>(accumulators[subtile][1][column]) * row_scale * weight_scales[column * 2 + 1]);
             }
-        }
-        // All 64 lanes participate, including zero-filled masked source rows.
-        // Keep the exchange outside the valid-row branch; index is in bytes.
-        ds_bpermute_bf16x8(source_byte_index, result);
-        // lane 0..3 -> first row, lane 4..7 -> second row; eight BF16 per lane.
-        const int output_local_row = subtile * 16 + read_row;
-        if (output_local_row < valid_rows) {
-            const int64_t output_row = static_cast<int64_t>(expert) * params.size_m
-                                     + row_base + output_local_row;
-            const int64_t offset = output_row * params.size_n + col_base
-                                 + consumer_id * 32 + read_group * 8;
-            // Wait only when the permuted values are needed by the store.
-            wait_lds();
-            *reinterpret_cast<bf16x8*>(params.output + offset) = result;
+            if (use_buffer) {
+                const uint32_t offset = static_cast<uint32_t>(local_row) * stride + local_col * sizeof(uint16_t);
+                const uint32x4 packed = __builtin_bit_cast(uint32x4, result);
+                asm volatile("buffer_store_dwordx4 %0,%1,%2,0 offen\n"
+                    :: "v"(packed), "v"(offset), "s"(output_resource) : "memory");
+            } else {
+                *reinterpret_cast<bf16x8*>(params.output + tile_base +
+                    static_cast<int64_t>(local_row) * params.size_n + local_col) = result;
+            }
         }
     }
 }
@@ -273,9 +247,15 @@ __device__ __forceinline__ void consumer_body(
     const uint32x4 weight_resource = buffer_resource(
         params.weights + static_cast<int64_t>(expert) * size_n * size_k,
         static_cast<uint32_t>(size_n * size_k));
+    const uint32_t b_lane_offset = static_cast<uint32_t>(lane_id) * 16u;
+    const uint32_t b_tile_offset = static_cast<uint32_t>(
+        __builtin_hcu_readfirstlane(output_column(col_base, consumer_id * 32))) * 64u;
+    const uint32_t b_half_stride = static_cast<uint32_t>(
+        __builtin_hcu_readfirstlane(size_n)) * 64u;
     auto load_weights = [&](BPacket& packet, int stage) {
-        const int weight_column = output_column(col_base, consumer_id * 32);
-        load_b_packet(packet, weight_resource, stage, size_n, 0, weight_column, lane_id);
+        load_b_packet(packet, weight_resource, b_lane_offset,
+            b_tile_offset + static_cast<uint32_t>(stage) * (2u * b_half_stride),
+            b_half_stride);
     };
     Int8Fragment a_fragments[kMSubtiles];
     const uint32_t shared_base = static_cast<uint32_t>(
@@ -287,12 +267,17 @@ __device__ __forceinline__ void consumer_body(
         ((col_group ^ (row_in_tile & 7)) * 16);
     const uint32_t a_base_second = shared_base + row_in_tile * kBlockK +
         (((col_group + 4) ^ (row_in_tile & 7)) * 16);
+    const uint32_t a_lane_offset = (lane_id >> 3) * static_cast<uint32_t>(size_k)
+        + (((lane_id & 7) ^ (lane_id >> 3)) * 16u);
+    uint32_t a_lane_offsets[kProducerRows / 8];
+    #pragma unroll
+    for (int panel = 0; panel < kProducerRows / 8; ++panel)
+        a_lane_offsets[panel] = a_lane_offset + panel * 8u * size_k;
     const uint32x4 a_resource = buffer_resource(a_base,
         static_cast<uint32_t>(valid_rows * params.size_k));
     auto load_next_a = [&](int stage) {
         if (consumer_id < kALoaderWaves) {
-            load_a_stage(shared, a_resource, consumer_id, lane_id,
-                         params.size_k, stage, valid_rows);
+            load_a_stage(shared, a_resource, a_lane_offsets, stage, valid_rows);
         }
     };
     load_next_a(0);
@@ -473,9 +458,8 @@ void launch(torch::Tensor inputs, torch::Tensor packed_b,
                     "signal must have at least E * ceil(M/64) elements");
         signal_ptr = signal.data_ptr<int32_t>();
     }
-    int blocks_per_cu = 4;
-    const char* env = std::getenv("HCU_STEP5_DEEPGEMM_G1_BLOCKS_PER_CU");
-    if (!env) env = std::getenv("W8A8_INT8_MASKED_BLOCKS_PER_CU");
+    int blocks_per_cu = 3;
+    const char* env = std::getenv("W8A8_MASKED_BLOCKS_PER_CU");
     if (env) {
         const int parsed = std::atoi(env);
         if (parsed > 0) {

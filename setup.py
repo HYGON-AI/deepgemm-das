@@ -51,6 +51,8 @@ GFX936_GFX938_SHARED_SOURCES = [
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_sparse.cu',
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_grouped_sparse.cu',
     'csrc/arch/gfx936_gfx938_shared/m_grouped_int8_gemm_nt_masked_pair32.cu',
+    'csrc/arch/gfx936_gfx938_shared/m_grouped_int8_gemm_nt_masked_fused.cu',
+    'csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_masked_fused.cu',
     'csrc/arch/gfx936_gfx938_shared/m_grouped_int8_gemm_nt_contiguous_pair32.cu',
 ]
 
@@ -110,7 +112,7 @@ GFX938_SOURCES = [
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous_pair32.cu',
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_masked_pair32.cu',
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_masked_pair32_v2.cu',
-    './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_masked_actop_fused.cu',
+    './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_masked_fused.cu',
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2.cu',
     './csrc/arch/gfx938/mega_mhc.cu',
 ]
@@ -379,6 +381,8 @@ BUILD_ONLY_W8A16_SOURCES = [
 ]
 
 BUILD_ONLY_W4A8_MASKED_SOURCES = [
+    ('./csrc/arch/wrapper/m_grouped_w4a8_gemm_nt_masked_fused.cu', 'wrapper'),
+    ('./csrc/arch/gfx936_gfx938_shared/m_grouped_w4a8_gemm_nt_masked_fused.cu', 'gfx936_gfx938_shared'),
     ('./csrc/common/deepgemm_ops.cpp', 'common'),
     ('./csrc/arch/wrapper/m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc.cu', 'wrapper'),
     ('./csrc/arch/wrapper/m_grouped_marlin_w4a8_gemm_nt_masked.cu', 'wrapper'),
@@ -838,8 +842,8 @@ def torch_version_over110():
     version=torch.__version__.split('.')
     return int(version[0])*100+int(version[1])>110
 
-def _get_megamoe_extension():
-    """HCU gfx938 MegaMoE (deepgemm.mega._C) — AOT unified LL/HT kernel.
+def _get_megamoe_extension(target_archs: Sequence[str]):
+    """HCU MegaMoE (deepgemm.mega._C) — AOT unified LL/HT kernel.
 
     Build-selection env vars (all optional):
       DG_MEGA_BUILD_LL=0 / DG_MEGA_SKIP_LL=1        skip low-latency kernel
@@ -855,6 +859,7 @@ def _get_megamoe_extension():
       DG_MEGA_W16_REGOPT=<mask>                      W16 register-pressure test
       DG_MEGA_BUILD_W4A8=0                           skip the W4A8 fused kernel
                                                    (V4.1 5120/2304, BM=64)
+      DG_MEGA_BUILD_WFP4A8=0                        skip the gfx938 WFP4A8 fused kernel
       DG_BUILD_ONLY_MEGAMOE=1                        build only deepgemm.mega._C
       DG_W4A8_PRODUCTION_OPT=0                       baseline W4A8 profile
       DG_W4A8_WATCHDOG=1                             enable device watchdog
@@ -913,10 +918,15 @@ def _get_megamoe_extension():
             mega_nvcc.append(f'-D{flag}=1')
             print(f'[setup] MegaMoE diagnostic flag {flag}=1')
 
-    # W4A8 lives in its own translation unit (kernels/w4a8/) so the W8A8
-    # kernel tree is not touched. DG_MEGA_BUILD_W4A8=0 drops it from the build.
+    # Each quantized path has its own translation unit. WFP4A8 follows the
+    # W4A8 build default unless overridden, and requires a gfx938 target.
     mega_sources = [os.path.join('csrc', 'megamoe', 'mega_moe.cu')]
-    if os.environ.get('DG_MEGA_BUILD_W4A8', '1') != '0':
+    source_archs = {}
+    build_w4a8 = os.environ.get('DG_MEGA_BUILD_W4A8', '1') != '0'
+    build_wfp4a8 = 'gfx938' in target_archs and (
+        os.environ.get('DG_MEGA_BUILD_WFP4A8', '1' if build_w4a8 else '0') != '0'
+    )
+    if build_w4a8 or build_wfp4a8:
         # Validated BM64 production profile. -1 selects L2 by template shape:
         # V4.1 NG1=20, NG3=35; other L2 shapes keep the baseline.
         defaults = {'DG_W4A8_L1_OPT': 1, 'DG_W4A8_L2_OPT': -1,
@@ -931,15 +941,18 @@ def _get_megamoe_extension():
             for flags in (mega_cxx, mega_nvcc):
                 flags.append(f'-D{name}={value}')
             print(f'[setup] {name}={value}')
-        mega_sources.append(os.path.join('csrc', 'megamoe', 'mega_moe_w4a8.cu'))
+    for mode, enabled in (('w4a8', build_w4a8), ('wfp4a8', build_wfp4a8)):
         for flags in (mega_cxx, mega_nvcc):
-            flags.append('-DDG_MEGA_MEGAMOE_W4A8=1')
-        print('[setup] MegaMoE W4A8 fused kernel (V4.1 BM=64) compiled in')
-    else:
-        print('[setup] MegaMoE W4A8 fused kernel skipped')
+            flags.append(f'-DDG_MEGA_MEGAMOE_{mode.upper()}={int(enabled)}')
+        if enabled:
+            source = os.path.join('csrc', 'megamoe', f'mega_moe_{mode}.cu')
+            mega_sources.append(source)
+            if mode == 'wfp4a8':
+                source_archs[source] = ['gfx938']
+        print(f'[setup] MegaMoE {mode.upper()} fused kernel ' + ('compiled in' if enabled else 'skipped'))
 
     root = os.path.dirname(os.path.abspath(__file__))
-    return CUDAExtension(
+    extension = CUDAExtension(
         name='deepgemm.mega._C',
         sources=mega_sources,
         include_dirs=[
@@ -948,6 +961,8 @@ def _get_megamoe_extension():
         ],
         extra_compile_args={'cxx': mega_cxx, 'nvcc': mega_nvcc},
     )
+    extension._dg_source_archs = source_archs
+    return extension
 
 def get_extensions():
     # Build the official MegaMoE extension without rebuilding deepgemm.op.
@@ -955,7 +970,7 @@ def get_extensions():
         targets = _resolve_rocm_archs()
         if not any(arch in targets for arch in ('gfx936', 'gfx938')):
             raise RuntimeError('DG_BUILD_ONLY_MEGAMOE requires gfx936 or gfx938')
-        return [_get_megamoe_extension()]
+        return [_get_megamoe_extension(targets)]
     extensions = []
     include_dirs = []
     library_dirs = []
@@ -1027,7 +1042,7 @@ def get_extensions():
     # SymmBuffer creation raises a not-supported error).
     # BMZ-w4a8: also build for gfx936 (BW200, 80 CU) — the new dev box.
     if "gfx938" in target_archs or "gfx936" in target_archs:
-        extensions.append(_get_megamoe_extension())
+        extensions.append(_get_megamoe_extension(target_archs))
     else:
         print(
             f'DeepGEMM MegaMoE skipped: unsupported archs {target_archs} '

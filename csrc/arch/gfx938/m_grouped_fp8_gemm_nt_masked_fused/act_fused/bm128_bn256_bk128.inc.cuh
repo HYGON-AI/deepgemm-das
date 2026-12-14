@@ -20,7 +20,7 @@
 #include <cstdlib>
 #include <string>
 
-namespace gfx938::actop_fused_bm128 {
+namespace gfx938::act_fused_bm128 {
 
 using int8x8 = int8_t __attribute__((ext_vector_type(8)));
 using int32x4 = int32_t __attribute__((ext_vector_type(4)));
@@ -388,6 +388,22 @@ __device__ __forceinline__ void consumer_body(
     const float* scales = reinterpret_cast<const float*>(
         shared + (Activation::kGated ? kScaleOffset : (stage_count & 1) * kAStageBytes));
     const int local_col = consumer_id * 32 + col_group * 8;
+    // One wave-uniform output resource for all M16 stores in this tile.
+    const int output_n = params.size_n / (Activation::kGated ? 2 : 1);
+    const int output_col_base = col_base / (Activation::kGated ? 2 : 1);
+    uint16_t* const output_tile = params.output +
+        (static_cast<int64_t>(expert) * params.size_m + row_base) * output_n + output_col_base;
+    const uint64_t output_stride = static_cast<uint64_t>(output_n) * sizeof(uint16_t);
+    const bool output_buffer_fits = static_cast<uint64_t>(kBlockM) * output_stride <= 0xffffffffull;
+    const uint64_t output_address = reinterpret_cast<uint64_t>(output_tile);
+    uint32x4 output_resource{static_cast<uint32_t>(output_address),
+        static_cast<uint32_t>(output_address >> 32), 0xffffffffu, 0x00020000u};
+    const uint32_t output_byte_stride = static_cast<uint32_t>(output_stride);
+    output_resource[1] |= (1u << 30) | ((output_byte_stride & 0x3fffu) << 16);
+    const int output_local_col = Activation::kGated ? local_col % (kBlockN / 2) : local_col;
+    const uint32_t output_lane_offset = static_cast<uint32_t>(row_in_tile) * output_byte_stride +
+        static_cast<uint32_t>(output_local_col) * sizeof(uint16_t);
+    const uint32_t output_m16_step = 16u * output_byte_stride;
     float weight_scales[8];
     #pragma unroll
     for (int column = 0; column < 8; ++column) {
@@ -433,9 +449,15 @@ __device__ __forceinline__ void consumer_body(
                 for (int column = 0; column < 8; ++column) {
                     activated[column] = bf16_bits(Activation::apply(from_bf16_bits(gate_tiles[subtile][column]), from_bf16_bits(up[column]), params.activation));
                 }
-                const int64_t output_row = static_cast<int64_t>(expert) * params.size_m + row_base + local_row;
-                const int64_t offset = output_row * (params.size_n / 2) + col_base / 2 + half_col;
-                *reinterpret_cast<bf16x8*>(params.output + offset) = activated;
+                if (output_buffer_fits) {
+                    const uint32x4 packed_output = __builtin_bit_cast(uint32x4, activated);
+                    const uint32_t output_tile_offset = static_cast<uint32_t>(subtile) * output_m16_step;
+                    asm volatile("buffer_store_dwordx4 %0,%1,%2,%3 offen offset:0\n"
+                        :: "v"(packed_output), "v"(output_lane_offset), "s"(output_resource),
+                           "s"(output_tile_offset) : "memory");
+                } else {
+                    *reinterpret_cast<bf16x8*>(output_tile + static_cast<int64_t>(local_row) * output_n + output_local_col) = activated;
+                }
             }
         }
     }
@@ -461,10 +483,15 @@ __device__ __forceinline__ void consumer_body(
                 #pragma unroll
                 for (int c=0;c<8;++c) result[c]=bf16_bits(Activation::apply(from_bf16_bits(result[c]),0.0f,params.activation));
             }
-            const int64_t output_offset =
-                (static_cast<int64_t>(expert) * params.size_m + row_base + local_row) *
-                params.size_n + col_base + local_col;
-            *reinterpret_cast<bf16x8*>(params.output + output_offset) = result;
+            if (output_buffer_fits) {
+                const uint32x4 packed_output = __builtin_bit_cast(uint32x4, result);
+                const uint32_t output_tile_offset = static_cast<uint32_t>(subtile) * output_m16_step;
+                asm volatile("buffer_store_dwordx4 %0,%1,%2,%3 offen offset:0\n"
+                    :: "v"(packed_output), "v"(output_lane_offset), "s"(output_resource),
+                       "s"(output_tile_offset) : "memory");
+            } else {
+                *reinterpret_cast<bf16x8*>(output_tile + static_cast<int64_t>(local_row) * output_n + output_local_col) = result;
+            }
         }
     }
     }
@@ -614,7 +641,7 @@ void launch(torch::Tensor inputs, torch::Tensor packed_b,
         signal_ptr = reinterpret_cast<int32_t*>(signal.data_ptr());
     }
     int blocks_per_cu = 2;
-    if (const char* env = std::getenv("W8A8_INT8_MASKED_BLOCKS_PER_CU")) {
+    if (const char* env = std::getenv("W8A8_MASKED_BLOCKS_PER_CU")) {
         const int parsed = std::atoi(env);
         if (parsed > 0) {
             blocks_per_cu = parsed;

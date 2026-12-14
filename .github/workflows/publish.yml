@@ -9,6 +9,8 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
+  checks: read
 
 concurrency:
   group: deepgemm-nightly-${{ github.ref }}
@@ -19,7 +21,7 @@ jobs:
     name: Publish (dtk${{ matrix.dtk }} / py${{ matrix.py }} / torch${{ matrix.torch }})
     if: github.ref == 'refs/heads/main'
     runs-on: hygon-build
-    timeout-minutes: 180
+    timeout-minutes: 360
     container:
       image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.dtk }}-rockylinux8.6-py${{ matrix.py }}
       options: --volume /opt/hyhal:/opt/hyhal:ro

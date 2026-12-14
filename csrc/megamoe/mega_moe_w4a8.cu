@@ -842,6 +842,7 @@ void register_w4a8_bindings(pybind11::module& m) {
         d["runtime_opt"] = DG_W4A8_RUNTIME_OPT;
         d["sched_opt"] = DG_W4A8_SCHED_OPT;
         d["watchdog"] = kW4A8Watchdog;
+        d["wfp4a8"] = (DG_MEGA_MEGAMOE_WFP4A8 != 0);
         return d;
     });
     m.def("get_w4a8_prepull_config", [](int t, int ranks, int epr, int ng, int grid, bool v41) {

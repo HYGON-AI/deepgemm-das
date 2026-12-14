@@ -68,7 +68,15 @@ from .moe_marlin_prefill import (
 from .m_group_gemm_nt_masked import (
     m_grouped_fp8_gemm_nt_masked,
     m_grouped_fp8_gemm_nt_masked_pair32_v2,
-    m_grouped_fp8_gemm_nt_masked_actop_fused,
+    m_grouped_fp8_gemm_nt_masked_act_fused,
+    m_grouped_fp8_gemm_nt_masked_actop_fused,  # Compatibility alias; prefer act_fused.
+    m_grouped_fp8_gemm_nt_masked_act_quant_fused,
+    m_grouped_int8_gemm_nt_masked_act_fused,
+    m_grouped_int8_gemm_nt_masked_actop_fused,  # Compatibility alias; prefer act_fused.
+    m_grouped_int8_gemm_nt_masked_act_quant_fused,
+    m_grouped_w4a8_gemm_nt_masked_act_fused,
+    m_grouped_w4a8_gemm_nt_masked_actop_fused,  # Compatibility alias; prefer act_fused.
+    m_grouped_w4a8_gemm_nt_masked_act_quant_fused,
     m_grouped_w4a8_gemm_nt_masked,
     m_grouped_w4a8_gemm_nt_masked_hipc, 
     m_grouped_w8a8_gemm_nt_masked, 
