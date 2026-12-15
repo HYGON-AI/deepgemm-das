@@ -616,86 +616,49 @@ def mega_mhc_prepare_fn(fn: torch.Tensor) -> torch.Tensor:
 
 ### 分页 Attention 接口（gfx936/gfx938）
 
-#### `paged_mqa_logits`
-
-来源：`op_test/test_paged_mqa_logits.py`
-
-分页 MQA logits，支持 dense decode 和 INT8 prefix prefill。计算各 head 的 QK 点积，经 ReLU 后按 weights 加权求和；不包含 softmax 或 value 聚合。
+#### Dense Paged MQA
 
 ```python
-def paged_mqa_logits(
-    q: torch.Tensor,                   # [B, R, H, 128]
-    fused_kv_cache: torch.Tensor,      # [P, S, 1, 128] 或量化布局 [P, S, 1, 132]
-    weights: torch.Tensor,             # [B*R, H] float32
-    context_lens: torch.Tensor,        # [B] int32
-    block_table: torch.Tensor,         # [B, T] int32
-    max_model_len: int,
-    *,
-    out: Optional[torch.Tensor] = None,
-    clean_logits: bool = True,
-    is_prefill: bool = False,
-) -> torch.Tensor:
-```
-
-参数：
-
-- `B` 为 batch，`R` 为 NextN，`H` 为 head 数；`P` 为物理页数，`S` 为每页 token 数（`BLOCK_KV`），`T` 为每个请求的页表长度。
-- `fused_kv_cache`：BF16/FP16 直接存储 KV；FP8 用 uint8 存储 E4M3FN bytes，INT8 用 int8 存储。
-  量化 cache 每页先存 `S*128` 个 KV bytes，再存 `S` 个 FP32 scale，而非逐 token 交错存储。
-- `context_lens` 包含本次 `R` 个 decode token。须满足 `R <= context_lens[b] <= min(max_model_len, T*S)`。
-- `block_table` 将逻辑页映射到物理页，所用页号须位于 `[0, P)`。
-- `max_model_len` 为正 int32 输出列数；不要求为未使用的输出 tail 分配 KV 页。
-- `out` 可选，须为连续 FP32 `[B*R, max_model_len]`，且不与输入共享 storage。
-- `clean_logits=True` 将 causal mask 和 tail 填为 `-inf`；`False` 时非有效区不保证清理。
-
-Decode 支持组合（`is_prefill=False`，`D=128`，`B>0`，`B*R<=65535`）：
-
-| Q / KV dtype | R | H | S |
-| --- | --- | --- | --- |
-| E4M3FN / packed E4M3FN、BF16 / packed E4M3FN | 1/2 | 8/16/32/64 | 4/8/16/32/64 |
-| BF16 / BF16、FP16 / FP16、INT8 / packed INT8 | 1–5 | 8/16/32/64 | 4/8/16/32/64 |
-| E4M3FN / packed E4M3FN | 1/2/4 | 32/64 | 1/64 |
-
-输入须在同一 GPU 且不参与 autograd；Q、weights、context_lens 连续，cache 页内和页表行内连续，
-`cache.stride(0)`（按元素计）须为 4 的倍数。E4M3FN Q 与 packed FP8 cache 的存储地址须 4-byte 对齐。
-`S=1` 或 FP8 `R=4` 时，cache 和页表须完全连续，且 `P*S*132<=INT_MAX`。
-返回 FP32 `[B*R, max_model_len]`，未传 `out` 时输出可能带行间 padding。
-
-计算语义（`k[b,t]` 为经页表寻址并按实际存储 scale 反量化后的 KV）：
-
-```text
-logits[b*R+r, t] = sum_h(weights[b*R+r, h] * max(dot(q[b,r,h], k[b,t]), 0))
-有效位置：0 <= t < context_lens[b] - R + r + 1
-其余位置：-inf（clean_logits=True）
-```
-
-调用示例：
-
-```python
-logits = deepgemm.paged_mqa_logits(
-    q, fused_kv_cache, weights, context_lens, block_table,
-    max_model_len=111000, clean_logits=True,
+get_paged_mqa_logits_metadata(context_lens, block_kv, num_sms=None, indices=None)
+fp8_fp4_paged_mqa_logits(
+    q, kv_cache, weights, context_lens, block_table,
+    schedule_meta, max_context_len, indices=None, *, is_prefill=False,
 )
 ```
 
-Prefix prefill（`is_prefill=True`，gfx936）：
-
-- Q 为 INT8 `[tokens, 1, H, 128]`，KV 为 packed INT8 `[P, S, 1, 132]`；`H=8/16/32/64`，`S=4/8/16/32/64`。
-- `weights` 为 FP32 `[tokens, H]`，须已乘入 Q 的量化 scale。KV scale 使用上述每页尾部 FP32 布局。
-- `context_lens` 为 INT32 `[tokens]`，表示各 query 可见的 KV 终点，满足 `0 <= context_lens[i] <= max_model_len`，可为零或非单调。
-- `block_table` 为 INT32 `[tokens, T]`，所有行必须对应同一 KV 序列且页表内容相同；`T*S >= max_model_len`。
-- Q/cache/weights/context_lens 连续，页表行内连续；Q/cache/weights 的地址须 16-byte 对齐。
-- 返回 FP32 `[tokens, max_model_len]`，每行 `[0, context_lens[i])` 为有效 logits，其余为 `-inf`。
-  该模式始终写入完整输出，不接受 `out`；允许 `tokens=0` 或 `max_model_len=0`。
+- `q` 为 `(payload, q_sf)`，payload 形状为 `[B,next_n,H,D]`。BF16、FP16、INT8 和非 MX 的 E4M3FN 传入 `q_sf=None`。MXFP4 的 packed payload 末维为 64 字节，`q_sf` 为 `int32[B,1,H]`，每个元素包含四个 UE8M0 scale。
+- `kv_cache` 为 `[P,block_kv,1,payload_bytes_with_scale]`。BF16 和 FP16 直接存储 KV。量化布局在每页的全部 payload 字节后存放每 token 的四字节 scale，标准 FP8 和 INT8 使用 FP32 scale，MXFP4 使用 packed UE8M0。
+- `context_lens` 为连续的 `int32[B,next_n]`，每个元素是对应 query 的可见长度。`block_table` 为 `int32[B,T]`，每行从逻辑页映射到物理页。`weights` 为 `float32[B*next_n,H]`。
+- 普通 Dense 路径支持 `H=8/16/32/64`、`block_kv=4/8/16/32/64`。MXFP4 使用 `next_n=1`、`H=16/32/64`、`block_kv=8/64`。在 MXFP4 下，相邻相同 `indices` 归入同一请求，每行仍使用自己的长度和页表。
+- HCU 的 `is_prefill=True` 选择 prefix prefill，支持 gfx936/gfx938 的 INT8，以及 gfx938 的 E4M3FN。该路径要求 `next_n=1`、共享的页表和已乘入 Q scale 的 FP32 weights。页表须覆盖 `max_context_len`。
+- metadata 由本接口的 producer 生成，并使用同样的长度、页大小和请求索引。显式传入 `schedule_meta=None` 时，计算入口按需准备调度。持久化 CTA 预算由设备架构和计算路径决定。Graph replay 更新长度或请求索引时，应一并捕获 metadata producer 和计算。
+- `num_sms` 为兼容旧调用保留，可省略。
+- 输出为 FP32 `[B*next_n,max_context_len]`。每个有效位置计算 QK 点积，逐 head 执行 ReLU，再按 weights 加权求和。可见区域外的输出未定义。
 
 ```python
-logits = deepgemm.paged_mqa_logits(
-    q, fused_kv_cache, weights, context_lens, block_table,
-    max_model_len=32768, clean_logits=True, is_prefill=True,
+metadata = deepgemm.get_paged_mqa_logits_metadata(context_lens, kv_cache.size(1))
+logits = deepgemm.fp8_fp4_paged_mqa_logits(
+    (q, None), kv_cache, weights, context_lens, block_table, metadata, max_context_len,
 )
 ```
 
-单测：`python3 op_test/test_paged_mqa_logits.py`。
+#### Sparse Paged MQA
+
+```python
+get_paged_sparse_mqa_logits_metadata(
+    context_lens, block_table, indices, page_kv,
+    sparse_kv_block_indices, qk_dtype, sparse_block_kv,
+)
+fp8_fp4_paged_sparse_mqa_logits(
+    q, kv_cache, weights, metadata, num_max_sparse_blocks, sparse_block_kv,
+)
+```
+
+- `q` 为 MXFP4 或 MXFP8 的 `(payload, q_sf)`，布局分别为 `[B,1,H,D_packed]` 和 `int32[B,1,H]`。逻辑 head 维度为 128，`H` 是 4 至 32 之间的 4 的倍数。KV 使用对应的页内 payload 与 packed UE8M0 scale 布局。`weights` 和 logits 均为 FP32。
+- 相邻的相同 `indices` 为同一请求。producer 使用每行长度、候选块索引及页表生成调度。有效候选按逻辑块索引严格递增。`num_max_sparse_blocks` 是不超过 4096 的正 4 倍数。`sparse_block_kv` 为 8 或 16，`page_kv` 为其正整数倍。
+- compute 需要 producer 生成的 metadata。输出形状为 `[B,num_max_sparse_blocks*sparse_block_kv]`，按原候选槽位写出。选中的候选块整块写回，未选中的槽位未定义。Graph replay 更新映射时，应一并捕获 producer 和 compute。
+
+单测命令为 `python3 op_test/test_paged_mqa_logits.py --no-benchmark`。
 
 #### `page_mqa_logits_sparse_mask`
 

@@ -55,9 +55,9 @@ MegaMoE fabric 通信需要 DTK 26.10+；旧 DTK 下的 HIP IPC 路径和构建�
 ### 非分页与分页 MQA logits
 
 - `mqa_logits`：窗口内的 query-key 分数计算，包含 BF16、INT8、FP8 和 BF16/FP4 路径，支持 Tensor 完整输出与 tuple 压缩输出。
-- `paged_mqa_logits`：分页 KV cache 的 logits 接口。
+- `fp8_fp4_paged_mqa_logits`：Dense 分页 logits，调度元数据由 `get_paged_mqa_logits_metadata` 生成。
 - `page_mqa_logits_sparse_mask`、`page_mqa_logits_sparse_mask_grouped`、`page_mqa_logits_sparse_mask_grouped_int8`：稀疏分页接口。
-- `fp8_fp4_paged_mqa_logits`、`fp8_fp4_paged_sparse_mqa_logits`：FP8/FP4 分页接口，配合对应 metadata 准备函数使用。
+- `fp8_fp4_paged_sparse_mqa_logits`：候选 Sparse 分页 logits，使用 `get_paged_sparse_mqa_logits_metadata` 生成的元数据。
 
 各接口的格式、架构支持、有效输出范围和调用示例见 [API 文档](<doc/deepgemm API 接口文档.md#兼容说明>)。非分页 MQA 回归测试：
 

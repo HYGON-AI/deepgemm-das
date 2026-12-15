@@ -159,14 +159,12 @@ else:
 from .legacy_compat import *
 from .mqa_logits import mqa_logits
 from .paged_mqa_logits import (
-    paged_mqa_logits,
     page_mqa_logits_sparse_mask,
     page_mqa_logits_sparse_mask_grouped,
     page_mqa_logits_sparse_mask_grouped_int8,
     get_paged_sparse_mqa_logits_metadata,
     fp8_fp4_paged_sparse_mqa_logits,
-    sparse_fp8_fp4_paged_mqa_logits,
-    get_paged_mqa_logits_fp4_metadata,
+    get_paged_mqa_logits_metadata,
     fp8_fp4_paged_mqa_logits,
 )
 from .m_group_gemm import (

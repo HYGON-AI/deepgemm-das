@@ -5,7 +5,6 @@
 #include "paged_mqa_logits/paged_mqa_logits.h"
 #include "paged_mqa_logits/paged_mqa_logits_dispatch.hpp"
 #include "paged_mqa_logits/paged_mqa_logits_impl.hpp"
-#include "paged_mqa_logits/paged_mqa_logits_fp4_impl.hpp"
 #include "paged_mqa_logits/paged_mqa_logits_int8_impl.hpp"
 
 #include "hip/hip_runtime.h"
@@ -21,14 +20,14 @@ torch::Tensor launch_paged_mqa_logits(
     const torch::Tensor& context_lens,
     const torch::Tensor& block_table,
     int max_context_len,
-    bool clean_logits,
     const std::optional<torch::Tensor>& supplied_output) {
     int batch_size, next_n, num_heads, head_dim;
     int num_kv_blocks, block_kv, num_heads_kv, head_dim_with_sf;
 
     std::tie(batch_size, next_n, num_heads, head_dim) = get_shape<4>(q);
     std::tie(num_kv_blocks, block_kv, num_heads_kv, head_dim_with_sf) = get_shape<4>(fused_kv_cache);
-    const auto& [batch_size_] = get_shape<1>(context_lens);
+    const auto batch_size_ = context_lens.size(0);
+    const auto lengths = paged_mqa_context(context_lens, max_context_len);
     const auto& [batch_size_next_n, num_heads_] = get_shape<2>(weights);
     const auto& [batch_size__, max_block_len] = get_shape<2>(block_table);
     const auto& kv_cache_stride_bytes = fused_kv_cache.stride(0);
@@ -96,13 +95,12 @@ torch::Tensor launch_paged_mqa_logits(
     constexpr int kTokensPerWarp = kPagedMqaTokensPerWave;
     constexpr int kTokensPerCta = kTokensPerWarp * num_math_warp_groups;
 
-    // Subpage stores need padded storage even when the caller supplies an output.
-    const bool use_supplied_output = supplied_output && block_kv >= mmac_row_tile;
+    // Stores are bounded by the visible width, including subpage tails.
     const int64_t output_alignment = block_kv < mmac_row_tile ? kTokensPerCta : block_kv;
-    const int64_t aligned_max_context_len = use_supplied_output ? max_context_len :
+    const int64_t aligned_max_context_len = supplied_output ? max_context_len :
         align(static_cast<int64_t>(max_context_len), output_alignment);
 
-    torch::Tensor logits = use_supplied_output ? *supplied_output :
+    torch::Tensor logits = supplied_output ? *supplied_output :
         torch::empty({batch_size * next_n, aligned_max_context_len}, q.options().dtype(torch::kFloat))
             .slice(-1, 0, max_context_len);
 
@@ -123,7 +121,7 @@ torch::Tensor launch_paged_mqa_logits(
     const int smem_size = block_kv < mmac_row_tile ? std::max(smem_kv_pipe_size, smem_cache_size) : smem_kv_pipe_size;
     // The page-table shape is a fixed upper bound even when graph replay changes
     // device context lengths. Output stride and launch width are independent.
-    const int64_t launch_tokens = clean_logits ? max_context_len :
+    const int64_t launch_tokens =
         std::min<int64_t>(max_context_len, static_cast<int64_t>(max_block_len) * block_kv);
     const int max_chunk_size = ceil_div(launch_tokens, int64_t{kTokensPerCta});
 
@@ -142,7 +140,6 @@ torch::Tensor launch_paged_mqa_logits(
                 DISPATCH_MULTI_NEXT_N(next_n, NEXT_N, [&] {
                     const dim3 per_query_grid = make_per_query_grid(NEXT_N);
                     DISPATCH_NUM_HEADS(num_heads, NUM_HEADS, [&] {
-                        auto kernel = paged_mqa_logits<Element, NEXT_N, NUM_HEADS, BLOCK_KV>;
                         auto launch_grid = per_query_grid;
                         int lds = smem_size;
                         if constexpr (paged_mqa_b16_reuses_kv<NEXT_N, NUM_HEADS, BLOCK_KV>) {
@@ -150,14 +147,13 @@ torch::Tensor launch_paged_mqa_logits(
                             launch_grid = multi_next_grid;
                             lds = kv_in_vgpr ? 0 : 4 * 16 * 128 * sizeof(Element);
                         } else if constexpr (BLOCK_KV >= 16 && NEXT_N == 1) {
-                            launch_grid = paged_mqa_persistent_grid<NEXT_N>(
-                                per_query_grid, kernel, block.x, lds, q.get_device(), clean_logits);
+                            launch_grid = paged_mqa_persistent_grid(per_query_grid, PagedMqaCtaKind::dense_b16, q.get_device());
                         }
                         paged_mqa_logits<Element, NEXT_N, NUM_HEADS, BLOCK_KV><<<launch_grid, block, lds, stream>>>(
                             reinterpret_cast<Element*>(q.data_ptr()), reinterpret_cast<Element*>(kv_cache.data_ptr()),
                             weights.data_ptr<float>(), batch_size, num_kv_blocks, kv_cache_stride_bytes,
-                            aligned_max_context_len, block_table_stride, context_lens.data_ptr<int32_t>(),
-                            logits.data_ptr<float>(), block_table.data_ptr<int32_t>(), clean_logits);
+                            aligned_max_context_len, block_table_stride, lengths,
+                            logits.data_ptr<float>(), block_table.data_ptr<int32_t>());
                     });
                 });
             });
@@ -183,15 +179,13 @@ torch::Tensor launch_paged_mqa_logits(
                     const int lds = BLOCK_KV < 16 || NEXT_N == 1 ? bf16_fp8_smem_size : 0;
                     auto launch_grid = BLOCK_KV < 16 ? make_per_query_grid(NEXT_N) : multi_next_grid;
                     if constexpr (NEXT_N == 1 && BLOCK_KV >= 16) {
-                        launch_grid = paged_mqa_persistent_grid<NEXT_N>(
-                            multi_next_grid, paged_mqa_logits_fp8_kv<NEXT_N, NUM_HEADS, BLOCK_KV>,
-                            block.x, lds, q.get_device(), clean_logits);
+                        launch_grid = paged_mqa_persistent_grid(multi_next_grid, PagedMqaCtaKind::dense_fp8_kv, q.get_device(), NUM_HEADS);
                     }
                     paged_mqa_logits_fp8_kv<NEXT_N, NUM_HEADS, BLOCK_KV><<<launch_grid, block, lds, stream>>>(
                         q.data_ptr<at::BFloat16>(), reinterpret_cast<uint8_t*>(kv_cache.data_ptr()),
                         kv_cache_scales.data_ptr<float>(), weights.data_ptr<float>(), kv_cache_stride_bytes,
-                        aligned_max_context_len, block_table_stride, context_lens.data_ptr<int32_t>(),
-                        logits.data_ptr<float>(), block_table.data_ptr<int32_t>(), clean_logits, batch_size);
+                        aligned_max_context_len, block_table_stride, lengths,
+                        logits.data_ptr<float>(), block_table.data_ptr<int32_t>(), batch_size);
                 });
             });
         });
@@ -200,21 +194,19 @@ torch::Tensor launch_paged_mqa_logits(
             DISPATCH_MULTI_NEXT_N(next_n, NEXT_N, [&] {
                 const dim3 per_query_grid = make_per_query_grid(NEXT_N);
                 DISPATCH_NUM_HEADS(num_heads, NUM_HEADS, [&] {
-                    auto kernel = paged_mqa_logits_int8<int8_t, NEXT_N, NUM_HEADS, BLOCK_KV>;
                     auto launch_grid = per_query_grid;
                     int lds = smem_size;
                     if constexpr (paged_mqa_i8_reuses_kv<NEXT_N, NUM_HEADS, BLOCK_KV>) {
                         launch_grid = multi_next_grid;
                         lds = 0;
                     } else if constexpr (BLOCK_KV >= 16 && NEXT_N == 1) {
-                        launch_grid = paged_mqa_persistent_grid<NEXT_N>(
-                            per_query_grid, kernel, block.x, lds, q.get_device(), clean_logits);
+                        launch_grid = paged_mqa_persistent_grid(per_query_grid, PagedMqaCtaKind::dense_int8, q.get_device());
                     }
                     paged_mqa_logits_int8<int8_t, NEXT_N, NUM_HEADS, BLOCK_KV><<<launch_grid, block, lds, stream>>>(
                         q.data_ptr<int8_t>(), kv_cache.data_ptr<int8_t>(), kv_cache_scales.data_ptr<float>(),
                         weights.data_ptr<float>(), batch_size, num_kv_blocks, kv_cache_stride_bytes,
-                        aligned_max_context_len, block_table_stride, context_lens.data_ptr<int32_t>(),
-                        logits.data_ptr<float>(), block_table.data_ptr<int32_t>(), clean_logits);
+                        aligned_max_context_len, block_table_stride, lengths,
+                        logits.data_ptr<float>(), block_table.data_ptr<int32_t>());
                 });
             });
         });
@@ -222,90 +214,251 @@ torch::Tensor launch_paged_mqa_logits(
 
     const hipError_t result = hipGetLastError();
     TORCH_CHECK(result == hipSuccess, "paged_mqa_logits launch: ", hipGetErrorString(result));
-    if (supplied_output && !use_supplied_output) {
-        supplied_output->copy_(logits);
-        return *supplied_output;
-    }
     return logits;
 }
 
-// Shape-fixed scan: device lengths may change on every graph replay.
-static __global__ void paged_mqa_fp4_metadata_kernel(const int* lens, int* schedule, int rows, int n, int ctas) {
-    // Two routes per uint64 node retain the 64 KB LDS ceiling while avoiding
-    // overflow when many long contexts contribute more than 2^32 splits.
-    extern __shared__ uint64_t prefix[];
-    const bool paired = n > 1 && rows / n >= 8;
-    const int routes = paired ? rows / n * ((n + 1) / 2) : rows;
-    const int pairs = (routes + 1) / 2;
-    int size = 1;
-    while (size < pairs)
-        size <<= 1;
-    const int tid = threadIdx.x;
-    for (int i = tid; i < size; i += 256) {
-        uint64_t count = 0;
-        for (int route = 2 * i; route < ::min(2 * i + 2, routes); ++route)
-            count += (uint64_t(paged_fp4_route_length(lens, route, n, paired)) + 255) / 256;
-        prefix[i] = count;
+namespace {
+
+__global__ __launch_bounds__(256) void paged_mqa_metadata_kernel(
+    const int* lengths, int64_t* prefix, int batch, int next_n, int stride) {
+    __shared__ uint64_t wave_ends[2][4], carry[2];
+    const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
+    const int queries = blockIdx.x == 0 ? 2 : 4;
+    const int groups = (next_n + queries - 1) / queries, units = batch * groups;
+    if (queries == 4) {
+        prefix += 2 * (batch * ((next_n + 1) / 2) + 1);
+    }
+    const int plane = units + 1;
+    if (!tid) {
+        prefix[0] = prefix[plane] = 0;
+        carry[0] = carry[1] = 0;
     }
     __syncthreads();
-    for (int step = 1; step < size; step <<= 1) {
-        for (int i = (tid + 1) * 2 * step - 1; i < size; i += 512 * step)
-            prefix[i] += prefix[i - step];
-        __syncthreads();
-    }
-    const uint64_t total = prefix[size - 1];
-    __syncthreads();
-    if (tid == 0)
-        prefix[size - 1] = 0;
-    __syncthreads();
-    for (int step = size / 2; step; step >>= 1) {
-        for (int i = (tid + 1) * 2 * step - 1; i < size; i += 512 * step) {
-            const uint64_t left = prefix[i - step];
-            prefix[i - step] = prefix[i];
-            prefix[i] += left;
-        }
-        __syncthreads();
-    }
-    for (int i = tid; i <= ctas; i += 256) {
-        const uint64_t target = uint64_t(i) * (total / ctas) + ::min(uint64_t(i), total % ctas);
-        int lo = 0, hi = pairs;
-        while (lo < hi) {
-            const int mid = (lo + hi) / 2;
-            const uint64_t end = mid + 1 < pairs ? prefix[mid + 1] : total;
-            if (end <= target)
-                lo = mid + 1;
-            else
-                hi = mid;
-        }
-        int route = routes;
-        uint64_t offset = 0;
-        if (lo < pairs) {
-            route = 2 * lo;
-            offset = target - prefix[lo];
-            const uint64_t first = (uint64_t(paged_fp4_route_length(lens, route, n, paired)) + 255) / 256;
-            if (offset >= first) {
-                ++route;
-                offset -= first;
+    for (int base = 0; base < units; base += 256) {
+        const int unit = base + tid;
+        int length = 0;
+        if (unit < units) {
+            const int request = groups == 1 ? unit : unit / groups;
+            const int first = (unit - request * groups) * queries;
+            const int last = ::min(first + queries, next_n);
+            if (stride) {
+                const auto* l = lengths + int64_t(request) * stride;
+                for (int i = first; i < last; ++i) {
+                    length = ::max(length, l[i]);
+                }
+            } else {
+                length = ::max(0, lengths[request] - (next_n - last));
             }
         }
-        schedule[2 * i] = route;
-        schedule[2 * i + 1] = offset;
+        uint64_t inclusive[2] = {
+            (uint64_t(length) + 15) / 16,
+            (uint64_t(length) + 63) / 64,
+        };
+        for (int offset = 1; offset < 64; offset <<= 1) {
+            #pragma unroll
+            for (int layout = 0; layout < 2; ++layout) {
+                const uint64_t left = __shfl_up(inclusive[layout], offset, 64);
+                if (lane >= offset) {
+                    inclusive[layout] += left;
+                }
+            }
+        }
+        if (lane == 63) {
+            wave_ends[0][wave] = inclusive[0];
+            wave_ends[1][wave] = inclusive[1];
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int layout = 0; layout < 2; ++layout) {
+            uint64_t offset = carry[layout];
+            for (int w = 0; w < wave; ++w) {
+                offset += wave_ends[layout][w];
+            }
+            if (unit < units) {
+                prefix[layout * plane + unit + 1] = offset + inclusive[layout];
+            }
+        }
+        __syncthreads();
+        if (!tid) {
+            #pragma unroll
+            for (int layout = 0; layout < 2; ++layout) {
+                carry[layout] += wave_ends[layout][0] + wave_ends[layout][1] +
+                                 wave_ends[layout][2] + wave_ends[layout][3];
+            }
+        }
+        __syncthreads();
     }
 }
 
-void launch_paged_mqa_fp4_metadata(const int* lens, int* schedule, int rows, int n, int ctas, hipStream_t stream) {
-    const bool paired = n > 1 && rows / n >= 8;
-    const int routes = paired ? rows / n * ((n + 1) / 2) : rows;
-    int size = 1;
-    while (size < (routes + 1) / 2)
-        size <<= 1;
-    paged_mqa_fp4_metadata_kernel<<<1, 256, size * sizeof(uint64_t), stream>>>(lens, schedule, rows, n, ctas);
+template <bool Half, bool Fp8Q, bool Fp8K, bool Aligned>
+struct PagedMqaB16 {
+    using Fragment = f16x8_t;
+    using Accumulator = fp32x4;
+    static constexpr int Step = 32, QBytes = Fp8Q ? 1 : 2, KBytes = Fp8K ? 1 : 2;
+    static constexpr auto CtaKind = !Fp8Q ? PagedMqaCtaKind::tiled_b16
+        : Aligned ? PagedMqaCtaKind::tiled_fp8_cast : PagedMqaCtaKind::tiled_fp8_cast_unaligned;
+    static constexpr bool Scaled = Fp8K;
+    static constexpr bool AlignedOperands = Aligned;
+    static constexpr bool StageSubpages = false, StageHighHeads = false;
+
+    template <bool Fp8>
+    static __device__ __forceinline__ Fragment load(const uint8_t* row, int step, int group) {
+        if constexpr (Fp8) {
+            const auto raw = paged_mqa_load<intx2, Aligned>(row + step * 32 + group * 8);
+            if constexpr (Half) {
+                return convert_fp8x8_e4m3fn_to_fp16(raw);
+            } else {
+                return convert_fp8x8_e4m3fn_to_bf16(raw);
+            }
+        } else {
+            return paged_mqa_load<Fragment, Aligned>(row + step * 64 + group * 16);
+        }
+    }
+
+    static __device__ __forceinline__ Fragment load_q(const uint8_t* row, int step, int group) {
+        return load<Fp8Q>(row, step, group);
+    }
+
+    static __device__ __forceinline__ Fragment load_k(const uint8_t* row, int step, int group) {
+        return load<Fp8K>(row, step, group);
+    }
+
+    static __device__ __forceinline__ void mma(Fragment k, Fragment q, Accumulator& c) {
+        builtin_b16_mmac<Half>(k.front, q.front, c);
+        builtin_b16_mmac<Half>(k.rear, q.rear, c);
+    }
+};
+
+template <bool Aligned>
+struct PagedMqaInt8 {
+    using Fragment = i8x16_t;
+    using Accumulator = int32x4_t;
+    static constexpr int Step = 64, QBytes = 1, KBytes = 1;
+    static constexpr auto CtaKind = PagedMqaCtaKind::tiled_int8;
+    static constexpr bool Scaled = true;
+    static constexpr bool AlignedOperands = Aligned;
+    static constexpr bool StageSubpages = false, StageHighHeads = Aligned;
+
+    static __device__ __forceinline__ Fragment load_q(const uint8_t* row, int step, int group) {
+        return paged_mqa_load<Fragment, Aligned>(row + step * 64 + group * 16);
+    }
+
+    static __device__ __forceinline__ Fragment load_k(const uint8_t* row, int step, int group) {
+        return load_q(row, step, group);
+    }
+
+    static __device__ __forceinline__ void load_subpages(
+        const PagedMqaWorkArgs& a, int physical_page, int begin, Fragment (&k)[2]) {
+        extern __shared__ __align__(1024) uint8_t lds[];
+        const int lane = threadIdx.x & 63;
+        auto* tile = lds + (threadIdx.x >> 6) * 2048;
+        const int page_tokens = ::min(16, a.page);
+        for (int i = 0; i < 16 / page_tokens; ++i) {
+            const int page = __shfl(physical_page, i * page_tokens, 64);
+            if (page < 0) {
+                continue;
+            }
+            const auto* payload = a.kv + int64_t(page) * a.kv_stride + (begin & (a.page - 1)) * 128;
+            alignas(16) long desc[2] = {static_cast<long>(reinterpret_cast<uintptr_t>(payload)),
+                                       (long(0x20000) << 32) | 0xfffffffe};
+            auto* destination = tile + i * page_tokens * 128;
+            if (a.page == 4) {
+                buffer_load_lds_x2(reinterpret_cast<v4i*>(desc), destination, lane * 8);
+            } else {
+                buffer_load_lds_x4(reinterpret_cast<v4i*>(desc), destination, lane * 16);
+                if (a.page >= 16) {
+                    buffer_load_lds_x4(reinterpret_cast<v4i*>(desc), destination + 1024, lane * 16 + 1024);
+                }
+            }
+        }
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
+        const auto* token = tile + (lane & 15) * 128 + (lane >> 4) * 16;
+        k[0] = physical_page >= 0 ? *reinterpret_cast<const Fragment*>(token) : Fragment{};
+        k[1] = physical_page >= 0 ? *reinterpret_cast<const Fragment*>(token + 64) : Fragment{};
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
+    }
+
+    static __device__ __forceinline__ void mma(Fragment k, Fragment q, Accumulator& c) {
+        builtin_i8_mmac(k.front, q.front, c);
+        builtin_i8_mmac(k.rear, q.rear, c);
+    }
+};
+
+} // namespace
+
+torch::Tensor make_paged_mqa_plan(const torch::Tensor& context_lens, int next_n) {
+    const int batch = context_lens.size(0);
+    // One wave can scan these query groups at the point of use. The
+    // unmodified lengths tensor remains live during graph replay.
+    if (batch * ((next_n + 1) / 2) <= 64) {
+        return context_lens;
+    }
+    auto plan = torch::empty({paged_mqa_plan_size(batch, next_n)}, context_lens.options().dtype(at::kLong));
+    const int stride = context_lens.dim() == 2 ? context_lens.size(1) : 0;
+    const auto stream = at::hip::getCurrentHIPStream(context_lens.get_device());
+    paged_mqa_metadata_kernel<<<next_n > 2 ? 2 : 1, 256, 0, stream>>>(
+        context_lens.data_ptr<int>(), plan.data_ptr<int64_t>(), batch, next_n, stride);
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "paged MQA work plan launch failed");
+    return plan;
 }
 
-#if defined(DEEPGEMM_ENABLE_GFX936)
-void launch_paged_mqa_fp4_fp16(PagedMqaFp4Args a, int device, hipStream_t stream) {
-    launch_paged_mqa_fp4<PagedFp4Fp16>(a, device, stream);
-}
+torch::Tensor launch_paged_mqa_logits_scheduled(
+    const torch::Tensor& q, const torch::Tensor& kv_cache, const torch::Tensor& weights,
+    const torch::Tensor& context_lens, const torch::Tensor& block_table, const torch::Tensor& plan,
+    int width, const std::optional<torch::Tensor>& out, bool gfx938) {
+    const int batch = q.size(0), next_n = q.size(1), heads = q.size(2), page = kv_cache.size(1);
+    auto logits = out ? *out : torch::empty({int64_t(batch) * next_n, width}, weights.options());
+    const int device = q.get_device();
+    const auto stream = at::hip::getCurrentHIPStream(device);
+    const auto* prefix = plan.scalar_type() == at::kLong ? plan.data_ptr<int64_t>() : nullptr;
+    const PagedMqaWorkArgs args{
+        static_cast<const uint8_t*>(q.data_ptr()), static_cast<const uint8_t*>(kv_cache.data_ptr()),
+        weights.data_ptr<float>(), block_table.data_ptr<int>(), prefix,
+        logits.data_ptr<float>(), paged_mqa_context(context_lens, width), kv_cache.stride(0) * kv_cache.element_size(),
+        block_table.stride(0), batch, next_n, page, __builtin_ctz(unsigned(page)), int(block_table.size(1)),
+        !prefix || plan.numel() == paged_mqa_plan_size(batch, next_n),
+    };
+
+    if (gfx938 && q.scalar_type() == at::ScalarType::Float8_e4m3fn) {
+#ifdef DEEPGEMM_ENABLE_GFX938
+        launch_paged_mqa_logits_fp8_scheduled(args, heads, device, stream);
+#else
+        TORCH_CHECK(false, "paged MQA FP8 compute requires a gfx938 build");
 #endif
+    } else {
+        const auto launch = [&]<bool Aligned>() {
+            DISPATCH_NUM_HEADS(heads, Heads, [&] {
+                if (q.scalar_type() == at::kChar) {
+                    launch_paged_mqa_pages<PagedMqaInt8<Aligned>, Heads>(args, device, stream);
+                } else if (q.scalar_type() == at::kHalf) {
+                    launch_paged_mqa_pages<PagedMqaB16<true, false, false, Aligned>, Heads>(args, device, stream);
+                } else if (q.scalar_type() == at::ScalarType::Float8_e4m3fn) {
+                    using CastFp8 = PagedMqaB16<true, true, true, Aligned>;
+                    if (!gfx938 && next_n == 2) {
+                        launch_paged_mqa_pages<CastFp8, Heads, 64>(args, device, stream);
+                    } else {
+                        launch_paged_mqa_pages<CastFp8, Heads>(args, device, stream);
+                    }
+                } else if (kv_cache.scalar_type() == at::kByte) {
+                    launch_paged_mqa_pages<PagedMqaB16<false, false, true, Aligned>, Heads>(args, device, stream);
+                } else {
+                    launch_paged_mqa_pages<PagedMqaB16<false, false, false, Aligned>, Heads>(args, device, stream);
+                }
+            });
+        };
+        if (paged_mqa_operands_aligned(args)) {
+            launch.template operator()<true>();
+        } else {
+            launch.template operator()<false>();
+        }
+    }
+    const auto result = hipGetLastError();
+    TORCH_CHECK(result == hipSuccess, "paged MQA multi-query launch: ", hipGetErrorString(result));
+    return logits;
+}
 
 } // namespace deepgemm

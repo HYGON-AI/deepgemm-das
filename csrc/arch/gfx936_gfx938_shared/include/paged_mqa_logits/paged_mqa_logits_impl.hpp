@@ -10,6 +10,9 @@
 
 #include "utils.h"
 
+#include "paged_mqa_logits/paged_mqa_logits.h"
+#include "paged_mqa_logits/cta_schedule.h"
+
 namespace deepgemm {
 
 typedef __fp16 fp16VecType;
@@ -130,6 +133,7 @@ __device__ __forceinline__ uint32_t fp8x2_e4m3fn_to_fp16(uint32_t pair) {
     const uint32_t value=(normal&normal_mask)|(__builtin_bit_cast(uint32_t,sub)&~normal_mask);
     return ((pair&0x00800080u)<<8)|(value&finite_mask)|(0x7fff7fffu&~finite_mask);
 }
+
 __device__ __forceinline__ f16x8_t convert_fp8x8_e4m3fn_to_fp16(intx2 words) {
     using u32x4=uint32_t __attribute__((ext_vector_type(4)));
     u32x4 result;
@@ -259,7 +263,7 @@ template <int kNextN = 1, int kNumHeads = 32, int BLOCK_KV = 64, int kNumWarps =
 __device__ __forceinline__ void
 paged_mqa_logits_bf16_fp8_kv_persistent_tile_loop(const at::BFloat16* q, const uint8_t* kv_block, const float* kv_block_scales,
                              const float* weights, const uint64_t kv_cache_stride_bytes, const uint64_t logits_stride,
-                             const uint64_t block_table_stride, const int* context_lens, float* logits,
+                             const uint64_t block_table_stride, PagedMqaContext context_lens, float* logits,
                              const int* block_table, int work_batch, int work_first, int work_last) {
     static_assert(kNextN == 1, "Persistent tile reuse supports R=1");
     constexpr int kHeadDim = 128;
@@ -288,7 +292,7 @@ paged_mqa_logits_bf16_fp8_kv_persistent_tile_loop(const at::BFloat16* q, const u
 
     const int q_idx = work_batch;
     int cta_idx = work_first;
-    const int context_len = context_lens[q_idx];
+    const int context_len = context_lens.extent<kNextN>(q_idx);
     const int num_kv = ceil_div(context_len, BLOCK_KV);
     int cta_seq_kv_offset = cta_idx * kTokensPerCta;
     const uint64_t base_logits_offset = q_idx * kNextN * logits_stride;
@@ -520,10 +524,8 @@ paged_mqa_logits_bf16_fp8_kv_persistent_tile_loop(const at::BFloat16* q, const u
                 #pragma unroll
                 for (int r = 0; r < kNextN; ++r) {
                     const uint64_t output_offset = base_logits_offset + r * logits_stride + seq_kv_offset;
-                    if (seq_kv_offset < logits_stride &&
-                        (seq_kv_offset < context_len)) {
-                        logits[output_offset] = seq_kv_offset < context_len - (kNextN - r) + 1
-                            ? sum_result[r][kv_iter] : -INFINITY;
+                    if (seq_kv_offset < context_lens.limit<kNextN>(q_idx, r, context_len)) {
+                        logits[output_offset] = sum_result[r][kv_iter];
                     }
                 }
             }
@@ -567,17 +569,16 @@ __device__ __forceinline__ float reduce_paged_fp8_kv_heads(
 
 template<int Heads, int Next>
 __global__ __launch_bounds__(256) void paged_mqa_logits_fp8_kv(
-    const uint16_t* q, const uint8_t* kv, const float* weights, const int* context,
-    const int* table, float* output, int width, int table_stride, bool clean) {
+    const uint16_t* q, const uint8_t* kv, const float* weights, PagedMqaContext context,
+    const int* table, float* output, int width, int table_stride) {
     constexpr int HeadTiles = Heads / 16;
     constexpr int Page = 64, Dim = 128;
     const int lane = threadIdx.x % 64, wave = threadIdx.x / 64;
     const int batch = blockIdx.y, query = blockIdx.x % Next;
-    const int first = (blockIdx.x / Next) * 256, length = context[batch];
+    const int first = (blockIdx.x / Next) * 256, length = context.extent<Next>(batch);
+    const int limit = context.limit<Next>(batch, query, length);
     const int64_t output_row = int64_t(batch * Next + query) * width;
-    if (first >= length) {
-        if (clean && first + threadIdx.x < width)
-            output[output_row + first + threadIdx.x] = -INFINITY;
+    if (first >= limit) {
         return;
     }
     f16x8_t q_operand[1][HeadTiles][4];
@@ -609,10 +610,9 @@ __global__ __launch_bounds__(256) void paged_mqa_logits_fp8_kv(
         sum += __shfl_down(sum, 16);
         sum += __shfl_down(sum, 32);
         const int token = first + wave * Page + i * 16 + lane;
-        if (lane < 16 && token < width && (clean || token < length)) {
+        if (lane < 16 && token < limit) {
             const auto* scale = reinterpret_cast<const float*>(k + Page * Dim);
-            output[output_row + token] = token < length - Next + query + 1
-                ? sum * scale[i * 16 + lane] : -INFINITY;
+            output[output_row + token] = sum * scale[i * 16 + lane];
         }
     }
 }
@@ -642,7 +642,7 @@ __device__ __forceinline__ void paged_mqa_logits_persistent_tile_loop(const Elem
                                  const uint64_t kv_cache_stride_bytes,
                                  const uint64_t logits_stride,
                                  const uint64_t block_table_stride,
-                                 const int* context_lens,
+                                 PagedMqaContext context_lens,
                                  float* logits,
                                  const int* block_table,
                                  int work_batch, int work_first, int work_last) {
@@ -669,7 +669,7 @@ __device__ __forceinline__ void paged_mqa_logits_persistent_tile_loop(const Elem
     const int next_n = kNextN != 1 ? blockIdx.x % kNextN : 0;
     const int q_idx = work_batch;
     int cta_idx = work_first;
-    const int context_len = context_lens[q_idx];
+    const int context_len = context_lens.extent<kNextN>(q_idx);
     const int num_kv = ceil_div(context_len, BLOCK_KV);
     int cta_seq_kv_offset = cta_idx * kTokensPerCta;
     const uint64_t base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
@@ -863,11 +863,8 @@ __device__ __forceinline__ void paged_mqa_logits_persistent_tile_loop(const Elem
             const int seq_kv_tile_offset = cta_seq_kv_offset + cta_tile_idx * KV_TILE;
             if (lane_idx < KV_TILE) {
                 const int seq_kv_offset = seq_kv_tile_offset + lane_idx;
-                if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
+                if (seq_kv_offset < context_lens.limit<kNextN>(q_idx, next_n, context_len)) {
                     logits[base_logits_offset + seq_kv_offset] = sum_result[kv_iter];
-                } else if (seq_kv_offset < logits_stride &&
-                           (seq_kv_offset < context_len)) {
-                    logits[base_logits_offset + seq_kv_offset] = -INFINITY;
                 }
             }
         }
@@ -952,22 +949,19 @@ __device__ __forceinline__ void paged_mqa_logits_load_pages(const Element* q,
                                  const uint64_t kv_cache_stride_bytes,
                                  const uint64_t logits_stride,
                                  const uint64_t block_table_stride,
-                                 const int* context_lens,
+                                 PagedMqaContext context_lens,
                                  float* logits,
-                                 const int* block_table,
-                                 bool clean_logits) {
+                                 const int* block_table) {
     if constexpr (kNextN == 1) {
-        if (!clean_logits) {
-            PagedMqaWorkRange work(context_lens, logits_stride, kNumWarps * kTokensPerWarp, batch_size);
-            int work_batch, work_first, work_last;
-            while (work.next(work_batch, work_first, work_last)) {
-                paged_mqa_logits_persistent_tile_loop<Element, kNextN, kNumHeads, kHeadDim, BLOCK_KV, kBatchSplit, kNumWarps, kTokensPerWarp>(
-                    q, kv_block, weights, kv_cache_stride_bytes, logits_stride, block_table_stride,
-                    context_lens, logits, block_table, work_batch, work_first, work_last);
-                __syncthreads(); // Q/KV LDS may be reused by the next request.
-            }
-            return;
+        PagedMqaWorkRange work(context_lens.data, context_lens.width, kNumWarps * kTokensPerWarp, batch_size);
+        int work_batch, work_first, work_last;
+        while (work.next(work_batch, work_first, work_last)) {
+            paged_mqa_logits_persistent_tile_loop<Element, kNextN, kNumHeads, kHeadDim, BLOCK_KV, kBatchSplit, kNumWarps, kTokensPerWarp>(
+                q, kv_block, weights, kv_cache_stride_bytes, logits_stride, block_table_stride,
+                context_lens, logits, block_table, work_batch, work_first, work_last);
+            __syncthreads(); // Q/KV LDS may be reused by the next request.
         }
+        return;
     }
 
     const int warp_idx = threadIdx.x / WARP_SIZE_GPU;
@@ -992,20 +986,12 @@ __device__ __forceinline__ void paged_mqa_logits_load_pages(const Element* q,
     const int next_n = kNextN != 1 ? blockIdx.x % kNextN : 0;
     const int q_idx = blockIdx.y;
     const int cta_idx = blockIdx.x / kNextN;
-    const int context_len = context_lens[q_idx];
+    const int context_len = context_lens.extent<kNextN>(q_idx);
     const int num_kv = ceil_div(context_len, BLOCK_KV);
     const int cta_seq_kv_offset = cta_idx * kTokensPerCta;
     const uint64_t base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
 
     if (cta_seq_kv_offset >= num_kv * BLOCK_KV) {
-        if (!clean_logits) return;
-        #pragma unroll
-        for (int i = t_id; i < kTokensPerCta; i += blockDim.x) {
-            const int seq_kv_offset = cta_seq_kv_offset + i;
-            if (seq_kv_offset < logits_stride) {
-                logits[base_logits_offset + seq_kv_offset] = -INFINITY;
-            }
-        }
         return;
     }
 
@@ -1111,11 +1097,8 @@ __device__ __forceinline__ void paged_mqa_logits_load_pages(const Element* q,
         const int seq_kv_tile_offset = cta_seq_kv_offset + cta_tile_idx * KV_TILE;
         if (lane_idx < KV_TILE) {
             const int seq_kv_offset = seq_kv_tile_offset + lane_idx;
-            if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
+            if (seq_kv_offset < context_lens.limit<kNextN>(q_idx, next_n, context_len)) {
                 logits[base_logits_offset + seq_kv_offset] = sum_result[kv_iter];
-            } else if (seq_kv_offset < logits_stride &&
-                       (clean_logits || seq_kv_offset < context_len)) {
-                logits[base_logits_offset + seq_kv_offset] = -INFINITY;
             }
         }
     }
@@ -1126,7 +1109,7 @@ __device__ __forceinline__ void
 paged_mqa_logits_fp8_kv_load_subpages(const at::BFloat16* q, const uint8_t* kv_block, const float* kv_block_scales,
                                          const float* weights, const uint64_t kv_cache_stride_bytes,
                                          const uint64_t logits_stride, const uint64_t block_table_stride,
-                                         const int* context_lens, float* logits, const int* block_table, bool clean_logits) {
+                                         PagedMqaContext context_lens, float* logits, const int* block_table) {
     extern __shared__ __align__(128 * 8) uint8_t smem_buffer[];
 
     constexpr int kHeadDim = 128;
@@ -1158,17 +1141,12 @@ paged_mqa_logits_fp8_kv_load_subpages(const at::BFloat16* q, const uint8_t* kv_b
     const int cta_idx = blockIdx.x / kNextN;
     const int start_page_idx = cta_idx * kNumWarps * PAGES_PER_WARP;
     const int warp_page_idx = start_page_idx + warp_idx * PAGES_PER_WARP;
-    const int context_len = context_lens[q_idx];
+    const int context_len = context_lens.extent<kNextN>(q_idx);
     const int num_pages = ceil_div(context_len, BLOCK_KV);
     const int base_seq_kv_offset = warp_page_idx * BLOCK_KV;
     const uint64_t base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
 
     if (start_page_idx >= num_pages) {
-        if (!clean_logits) return;
-        const int seq_kv_offset = base_seq_kv_offset + lane_idx;
-        if (seq_kv_offset < logits_stride) {
-            logits[base_logits_offset + seq_kv_offset] = -INFINITY;
-        }
         return;
     }
 
@@ -1363,11 +1341,6 @@ paged_mqa_logits_fp8_kv_load_subpages(const at::BFloat16* q, const uint8_t* kv_b
     }
 
     if (warp_page_idx >= num_pages) {
-        if (!clean_logits) return;
-        const int seq_kv_offset = base_seq_kv_offset + lane_idx;
-        if (seq_kv_offset < logits_stride) {
-            logits[base_logits_offset + seq_kv_offset] = -INFINITY;
-        }
         return;
     }
 
@@ -1519,11 +1492,8 @@ paged_mqa_logits_fp8_kv_load_subpages(const at::BFloat16* q, const uint8_t* kv_b
     __syncthreads();
 
     const int seq_kv_offset = base_seq_kv_offset + lane_idx;
-    if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
+    if (seq_kv_offset < context_lens.limit<kNextN>(q_idx, next_n, context_len)) {
         logits[base_logits_offset + seq_kv_offset] = smem_write_back[lane_idx];
-    } else if (seq_kv_offset < logits_stride &&
-               (clean_logits || seq_kv_offset < context_len)) {
-        logits[base_logits_offset + seq_kv_offset] = -INFINITY;
     }
 }
 
@@ -1538,10 +1508,9 @@ __device__ __forceinline__ void paged_mqa_logits_load_subpages(const Element* q,
                                              const uint64_t kv_cache_stride_bytes,
                                              const uint64_t logits_stride,
                                              const uint64_t block_table_stride,
-                                             const int* context_lens,
+                                             PagedMqaContext context_lens,
                                              float* logits,
-                                             const int* block_table,
-                                             bool clean_logits) {
+                                             const int* block_table) {
     const int& warp_idx = threadIdx.x / 64;
     const int& lane_idx = threadIdx.x % 64;
     const int& t_id = threadIdx.x;
@@ -1569,18 +1538,13 @@ __device__ __forceinline__ void paged_mqa_logits_load_subpages(const Element* q,
     int q_idx = blockIdx.y;
     int start_kv_idx = blockIdx.x / kNextN * kNumWarps * PAGES_PER_WARP;
     int warp_kv_idx = start_kv_idx + warp_idx * PAGES_PER_WARP;
-    int context_len = context_lens[q_idx];
+    int context_len = context_lens.extent<kNextN>(q_idx);
     int num_kv = ceil_div(context_len, BLOCK_KV);
 
     auto base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
     auto base_seq_kv_offset = warp_kv_idx * BLOCK_KV;
 
     if (start_kv_idx >= num_kv) {
-        if (!clean_logits) return;
-        auto fill_offset = base_logits_offset + base_seq_kv_offset + lane_idx;
-        if (base_seq_kv_offset + lane_idx < logits_stride) {
-            logits[fill_offset] = -INFINITY;
-        }
         return;
     }
 
@@ -1602,11 +1566,6 @@ __device__ __forceinline__ void paged_mqa_logits_load_subpages(const Element* q,
     __syncthreads();
 
     if (warp_kv_idx >= num_kv) {
-        if (!clean_logits) return;
-        auto fill_offset = base_logits_offset + base_seq_kv_offset + lane_idx;
-        if (base_seq_kv_offset + lane_idx < logits_stride) {
-            logits[fill_offset] = -INFINITY;
-        }
         return;
     }
 
@@ -1713,10 +1672,8 @@ __device__ __forceinline__ void paged_mqa_logits_load_subpages(const Element* q,
     float permuted_result = smem_write_back[lane_idx];
 
     auto seq_kv_offset = base_seq_kv_offset + lane_idx;
-    if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
+    if (seq_kv_offset < context_lens.limit<kNextN>(q_idx, next_n, context_len)) {
         logits[base_logits_offset + seq_kv_offset] = permuted_result;
-    } else if (clean_logits || seq_kv_offset < context_len) {
-        logits[base_logits_offset + seq_kv_offset] = -INFINITY;
     }
 }
 
@@ -1728,13 +1685,13 @@ __attribute__((aligned((paged_mqa_b16_reuses_kv<Next, Heads, Page> ? 512 : 256))
 #endif
 __global__ void paged_mqa_logits(const Element* q, const Element* kv_block, const float* weights,
     int batch, int num_pages, uint64_t kv_stride, uint64_t logits_stride, uint64_t block_table_stride,
-    const int* context_lens, float* logits, const int* block_table, bool clean_logits) {
+    PagedMqaContext context_lens, float* logits, const int* block_table) {
     constexpr int Warps = kPagedMqaWarps;
     constexpr int TokensPerWave = kPagedMqaTokensPerWave;
     if constexpr (Page < 16) {
         paged_mqa_logits_load_subpages<Element, Next, Heads, 128, Page, TokensPerWave, Warps>(
             q, kv_block, weights, batch, num_pages, kv_stride, logits_stride, block_table_stride,
-            context_lens, logits, block_table, clean_logits);
+            context_lens, logits, block_table);
     } else if constexpr (paged_mqa_b16_reuses_kv<Next, Heads, Page>) {
         constexpr int kNextN = Next, kNumHeads = Heads, kHeadDim = 128, BLOCK_KV = Page;
         constexpr bool kKvInVgpr = paged_mqa_b16_kv_in_vgpr<Next, Heads>;
@@ -1760,18 +1717,10 @@ __global__ void paged_mqa_logits(const Element* q, const Element* kv_block, cons
         const int lane_idx = threadIdx.x % WARP_SIZE_GPU;
         const int t_id = threadIdx.x;
         const int q_idx = blockIdx.y;
-        const int context_len = context_lens[q_idx];
+        const int context_len = context_lens.extent<kNextN>(q_idx);
         const int num_kv = ceil_div(context_len, BLOCK_KV);
         const int cta_seq_kv_offset = blockIdx.x * kTokensPerCta;
         if (cta_seq_kv_offset >= num_kv * BLOCK_KV) {
-            if (!clean_logits) return;
-            #pragma unroll
-            for (int next_n = 0; next_n < kNextN; ++next_n) {
-                const int seq_kv_offset = cta_seq_kv_offset + t_id;
-                if (seq_kv_offset < logits_stride) {
-                    logits[q_idx * kNextN * logits_stride + next_n * logits_stride + seq_kv_offset] = -INFINITY;
-                }
-            }
             return;
         }
 
@@ -1904,11 +1853,8 @@ __global__ void paged_mqa_logits(const Element* q, const Element* kv_block, cons
                 if (lane_idx < KV_TILE) {
                     const int seq_kv_offset = seq_kv_tile_offset + lane_idx;
                     const uint64_t base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
-                    if (valid && seq_kv_offset < context_len - (kNextN - next_n) + 1) {
+                    if (valid && seq_kv_offset < context_lens.limit<kNextN>(q_idx, next_n, context_len)) {
                         logits[base_logits_offset + seq_kv_offset] = sum;
-                    } else if (seq_kv_offset < logits_stride &&
-                               (clean_logits || seq_kv_offset < context_len)) {
-                        logits[base_logits_offset + seq_kv_offset] = -INFINITY;
                     }
                 }
             }
@@ -1916,7 +1862,7 @@ __global__ void paged_mqa_logits(const Element* q, const Element* kv_block, cons
     } else {
         paged_mqa_logits_load_pages<Element, Next, Heads, 128, Page, Page * Warps, Warps, TokensPerWave>(
             q, kv_block, weights, batch, num_pages, kv_stride, logits_stride, block_table_stride,
-            context_lens, logits, block_table, clean_logits);
+            context_lens, logits, block_table);
     }
 }
 
@@ -1924,25 +1870,23 @@ template <int kNextN = 1, int kNumHeads = 32, int BLOCK_KV = 64, int kNumWarps =
 __attribute__((amdgpu_flat_work_group_size(1, BLOCK_KV < 16 ? 512 : kNumWarps * WARP_SIZE_GPU)))
 __global__ void paged_mqa_logits_fp8_kv(const at::BFloat16* q, const uint8_t* kv_block, const float* kv_block_scales,
                              const float* weights, const uint64_t kv_cache_stride_bytes, const uint64_t logits_stride,
-                             const uint64_t block_table_stride, const int* context_lens, float* logits,
-                             const int* block_table, bool clean_logits, int batch_size) {
+                             const uint64_t block_table_stride, PagedMqaContext context_lens, float* logits,
+                             const int* block_table, int batch_size) {
     if constexpr (BLOCK_KV < 16) {
         paged_mqa_logits_fp8_kv_load_subpages<kNextN, kNumHeads, BLOCK_KV, kTokensPerWarp, kNumWarps>(
             q, kv_block, kv_block_scales, weights, kv_cache_stride_bytes, logits_stride, block_table_stride,
-            context_lens, logits, block_table, clean_logits);
+            context_lens, logits, block_table);
     } else {
         if constexpr (kNextN == 1) {
-            if (!clean_logits) {
-                PagedMqaWorkRange work(context_lens, logits_stride, kNumWarps * kTokensPerWarp, batch_size);
-                int work_batch, work_first, work_last;
-                while (work.next(work_batch, work_first, work_last)) {
-                    paged_mqa_logits_bf16_fp8_kv_persistent_tile_loop<kNextN, kNumHeads, BLOCK_KV, kNumWarps, kTokensPerWarp>(
-                        q, kv_block, kv_block_scales, weights, kv_cache_stride_bytes, logits_stride,
-                        block_table_stride, context_lens, logits, block_table, work_batch, work_first, work_last);
-                    __syncthreads(); // Q/KV LDS may be reused by the next request.
-                }
-                return;
+            PagedMqaWorkRange work(context_lens.data, context_lens.width, kNumWarps * kTokensPerWarp, batch_size);
+            int work_batch, work_first, work_last;
+            while (work.next(work_batch, work_first, work_last)) {
+                paged_mqa_logits_bf16_fp8_kv_persistent_tile_loop<kNextN, kNumHeads, BLOCK_KV, kNumWarps, kTokensPerWarp>(
+                    q, kv_block, kv_block_scales, weights, kv_cache_stride_bytes, logits_stride,
+                    block_table_stride, context_lens, logits, block_table, work_batch, work_first, work_last);
+                __syncthreads(); // Q/KV LDS may be reused by the next request.
             }
+            return;
         }
 
         constexpr int kHeadDim = 128;
@@ -1973,23 +1917,12 @@ __global__ void paged_mqa_logits_fp8_kv(const at::BFloat16* q, const uint8_t* kv
 
         const int q_idx = blockIdx.y;
         const int cta_idx = blockIdx.x;
-        const int context_len = context_lens[q_idx];
+        const int context_len = context_lens.extent<kNextN>(q_idx);
         const int num_kv = ceil_div(context_len, BLOCK_KV);
         const int cta_seq_kv_offset = cta_idx * kTokensPerCta;
         const uint64_t base_logits_offset = q_idx * kNextN * logits_stride;
 
         if (cta_seq_kv_offset >= num_kv * BLOCK_KV) {
-            if (!clean_logits) return;
-#pragma unroll
-            for (int i = t_id; i < kTokensPerCta; i += blockDim.x) {
-                const int seq_kv_offset = cta_seq_kv_offset + i;
-                if (seq_kv_offset < logits_stride) {
-                    #pragma unroll
-                    for (int r = 0; r < kNextN; ++r) {
-                        logits[base_logits_offset + r * logits_stride + seq_kv_offset] = -INFINITY;
-                    }
-                }
-            }
             return;
         }
 
@@ -1998,12 +1931,6 @@ __global__ void paged_mqa_logits_fp8_kv(const at::BFloat16* q, const uint8_t* kv
             // at the LDS barriers used by the single-query path.
             const int wave_first = cta_seq_kv_offset + warp_idx * kTokensPerWarp;
             if (wave_first >= context_len) {
-                if (clean_logits && wave_first + lane_idx < logits_stride) {
-                    #pragma unroll
-                    for (int r = 0; r < kNextN; ++r) {
-                        logits[base_logits_offset + r * logits_stride + wave_first + lane_idx] = -INFINITY;
-                    }
-                }
                 return;
             }
         }
@@ -2284,15 +2211,296 @@ __global__ void paged_mqa_logits_fp8_kv(const at::BFloat16* q, const uint8_t* kv
                 #pragma unroll
                 for (int r = 0; r < kNextN; ++r) {
                     const uint64_t output_offset = base_logits_offset + r * logits_stride + seq_kv_offset;
-                    if (seq_kv_offset < logits_stride &&
-                        (clean_logits || seq_kv_offset < context_len)) {
-                        logits[output_offset] = seq_kv_offset < context_len - (kNextN - r) + 1
-                            ? sum_result[r][kv_iter] : -INFINITY;
+                    if (seq_kv_offset < context_lens.limit<kNextN>(q_idx, r, context_len)) {
+                        logits[output_offset] = sum_result[r][kv_iter];
                     }
                 }
             }
         }
     }
+}
+
+constexpr int kPagedMqaWaveTile = 16;
+
+inline bool paged_mqa_operands_aligned(const PagedMqaWorkArgs& a) {
+    return (reinterpret_cast<uintptr_t>(a.q) | reinterpret_cast<uintptr_t>(a.kv) | a.kv_stride) % 16 == 0;
+}
+
+template <class Fragment, bool Aligned>
+__device__ __forceinline__ Fragment paged_mqa_load(const uint8_t* address) {
+    if constexpr (Aligned) {
+        return *reinterpret_cast<const Fragment*>(address);
+    } else {
+        Fragment fragment;
+        __builtin_memcpy(&fragment, address, sizeof(fragment));
+        return fragment;
+    }
+}
+
+template <bool Inline, int Tile, int Queries = 2>
+class PagedMqaQueryRange {
+    const int64_t* prefix_;
+    uint64_t cursor_, end_, base_ = 0;
+    uint64_t lane_tiles_ = 0;
+    int unit_ = 0;
+
+public:
+    __device__ __forceinline__ PagedMqaQueryRange(
+        const PagedMqaWorkArgs& a, int units, int groups, unsigned worker, unsigned workers)
+        : prefix_(a.prefix) {
+        if constexpr (!Inline) {
+            if constexpr (Queries == 4) {
+                prefix_ += 2 * (a.batch * ((a.next_n + 1) / 2) + 1);
+            }
+            if constexpr (Tile == 64) {
+                prefix_ += units + 1;
+            }
+        }
+        uint64_t total, inclusive = 0;
+        if constexpr (Inline) {
+            const int lane = threadIdx.x & 63;
+            if (lane < units) {
+                const int request = groups == 1 ? lane : lane / groups;
+                const int first = (lane - request * groups) * Queries;
+                int length = 0;
+                #pragma unroll
+                for (int row = 0; row < Queries; ++row) {
+                    if (first + row < a.next_n) {
+                        length = ::max(length, a.context.limit(request, first + row, a.next_n));
+                    }
+                }
+                lane_tiles_ = (uint64_t(length) + Tile - 1) / Tile;
+            }
+            inclusive = lane_tiles_;
+            for (int offset = 1; offset < 64; offset <<= 1) {
+                const uint64_t left = __shfl_up(inclusive, offset, 64);
+                if (lane >= offset) {
+                    inclusive += left;
+                }
+            }
+            total = __shfl(inclusive, 63, 64);
+        } else {
+            total = prefix_[units];
+        }
+        const uint64_t quotient = total <= UINT32_MAX ? uint32_t(total) / workers : total / workers;
+        const uint64_t remainder = total - quotient * workers;
+        cursor_ = worker * quotient + ::min(uint64_t(worker), remainder);
+        end_ = cursor_ + quotient + (worker < remainder);
+        if (cursor_ >= end_) {
+            return;
+        }
+        // Prefix counts are monotonic and omit empty query groups.
+        if constexpr (Inline) {
+            unit_ = __ffsll(__ballot(inclusive > cursor_)) - 1;
+            base_ = __shfl(inclusive - lane_tiles_, unit_, 64);
+        } else {
+            int hi = units;
+            while (unit_ < hi) {
+                const int middle = unit_ + (hi - unit_) / 2;
+                if (uint64_t(prefix_[middle + 1]) <= cursor_) {
+                    unit_ = middle + 1;
+                } else {
+                    hi = middle;
+                }
+            }
+            base_ = prefix_[unit_];
+        }
+    }
+
+    __device__ __forceinline__ bool next(int& unit, int& first, int& last) {
+        while (cursor_ < end_) {
+            const uint64_t boundary = Inline ? base_ + __shfl(lane_tiles_, unit_, 64) : prefix_[unit_ + 1];
+            const uint64_t stop = ::min(boundary, end_);
+            unit = unit_++;
+            first = int(cursor_ - base_);
+            last = int(stop - base_);
+            cursor_ = stop;
+            base_ = boundary;
+            if (first < last) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+template <class Math, int Heads, int Rows, bool Subpage>
+__device__ __forceinline__ void paged_mqa_score_span(
+    const PagedMqaWorkArgs& a, int request, int first, int last, int first_query) {
+    constexpr int dim = 128, head_tiles = (Heads + 15) / 16;
+    constexpr int steps = dim / Math::Step, q_bytes = dim * Math::QBytes;
+    constexpr int k_bytes = dim * Math::KBytes;
+    const int lane = threadIdx.x & 63, pos = lane & 15, group = lane >> 4;
+    const int row_base = request * a.next_n + first_query;
+    int ends[Rows];
+    int max_end = 0;
+    #pragma unroll
+    for (int row = 0; row < Rows; ++row) {
+        ends[row] = a.context.limit(request, first_query + row, a.next_n);
+        max_end = ::max(max_end, ends[row]);
+    }
+    // The opaque plan is width-independent. An explicitly cropped output
+    // may cover only part of a request's scheduled range.
+    last = ::min(last, int((int64_t(max_end) + kPagedMqaWaveTile - 1) / kPagedMqaWaveTile));
+    if (first >= last) {
+        return;
+    }
+
+    // The last tile may contain padding pages. The limit is uniform within a wave.
+    const int page_limit = Subpage
+        ? ::min(a.table_cols, ((__builtin_amdgcn_readfirstlane(max_end) - 1) >> a.page_shift) + 1)
+        : a.table_cols;
+    using Fragment = typename Math::Fragment;
+    Fragment q[Rows][head_tiles][steps];
+    float weights[Rows][head_tiles][4];
+    #pragma unroll
+    for (int row = 0; row < Rows; ++row) {
+        const auto* query = a.q + int64_t(row_base + row) * Heads * q_bytes;
+        const auto* weight = a.weights + int64_t(row_base + row) * Heads;
+        #pragma unroll
+        for (int h = 0; h < head_tiles; ++h) {
+            const int head = h * 16 + pos;
+            #pragma unroll
+            for (int s = 0; s < steps; ++s) {
+                q[row][h][s] = head < Heads
+                    ? Math::load_q(query + head * q_bytes, s, group) : Fragment{};
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int weight_head = h * 16 + group + 4 * j;
+                weights[row][h][j] = weight_head < Heads ? weight[weight_head] : 0.f;
+            }
+        }
+    }
+
+    const auto* table = a.table + int64_t(request) * a.table_stride;
+    for (int tile = first; tile < last; ++tile) {
+        const int begin = tile * kPagedMqaWaveTile;
+        const int token = begin + pos;
+        const int logical_page = (Subpage ? token : begin) >> a.page_shift;
+        int physical_page = logical_page < page_limit ? table[logical_page] : -1;
+        if constexpr (!Subpage) {
+            physical_page = __builtin_amdgcn_readfirstlane(physical_page);
+        }
+        const bool valid_page = physical_page >= 0;
+        const int in_page = token & (a.page - 1);
+        const auto* page = a.kv + int64_t(valid_page ? physical_page : 0) * a.kv_stride;
+
+        Fragment k[steps];
+        if constexpr ((Subpage && Math::StageSubpages) || (Heads == 64 && Math::StageHighHeads)) {
+            Math::load_subpages(a, physical_page, begin, k);
+        } else {
+            #pragma unroll
+            for (int s = 0; s < steps; ++s) {
+                k[s] = valid_page ? Math::load_k(page + in_page * k_bytes, s, group) : Fragment{};
+            }
+        }
+        float scale = 1.f;
+        if constexpr (Math::Scaled) {
+            if (lane < 16 && valid_page) {
+                scale = paged_mqa_load<float, Math::AlignedOperands>(
+                    page + a.page * k_bytes + in_page * sizeof(float));
+            }
+        }
+
+        // A single register fragment is consumed by each live query before
+        // the wave issues its next KV tile. The query fragments stay live
+        // for this contiguous range of tiles.
+        #pragma unroll
+        for (int row = 0; row < Rows; ++row) {
+            if (begin >= ends[row]) {
+                continue;
+            }
+            typename Math::Accumulator dots[head_tiles]{};
+            // Independent head tiles hide MMAC dependency latency without
+            // keeping a second query's accumulators live at the same time.
+            #pragma unroll
+            for (int s = 0; s < steps; ++s) {
+                #pragma unroll
+                for (int h = 0; h < head_tiles; ++h) {
+                    Math::mma(k[s], q[row][h][s], dots[h]);
+                }
+            }
+            float sum = 0.f;
+            #pragma unroll
+            for (int h = 0; h < head_tiles; ++h) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    sum += fmaxf(float(dots[h][j]), 0.f) * weights[row][h][j];
+                }
+            }
+            sum += __shfl_down(sum, 16, 64);
+            sum += __shfl_down(sum, 32, 64);
+            if (lane < 16 && valid_page && token < ends[row]) {
+                a.logits[int64_t(row_base + row) * a.context.width + token] = sum * scale;
+            }
+        }
+    }
+}
+
+template <class Math, int Heads, bool Subpage, bool Inline, int Queries, int Tile>
+__global__ __launch_bounds__(256) void paged_mqa_logits_kv_reuse_kernel(PagedMqaWorkArgs a) {
+    const unsigned wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+    const int groups = (a.next_n + Queries - 1) / Queries;
+    const int units = a.batch * groups;
+    PagedMqaQueryRange<Inline, Tile, Queries> range(a, units, groups, blockIdx.x * 4 + wave, gridDim.x * 4);
+    int unit, first, last;
+    while (range.next(unit, first, last)) {
+        const int request = groups == 1 ? unit : unit / groups;
+        const int query = (unit - request * groups) * Queries;
+        first *= Tile / kPagedMqaWaveTile;
+        last *= Tile / kPagedMqaWaveTile;
+        if constexpr (Queries == 4) {
+            if (query + 3 < a.next_n) {
+                paged_mqa_score_span<Math, Heads, 4, Subpage>(a, request, first, last, query);
+                continue;
+            }
+            if (query + 2 < a.next_n) {
+                paged_mqa_score_span<Math, Heads, 3, Subpage>(a, request, first, last, query);
+                continue;
+            }
+        }
+        if (query + 1 < a.next_n) {
+            paged_mqa_score_span<Math, Heads, 2, Subpage>(a, request, first, last, query);
+        } else {
+            paged_mqa_score_span<Math, Heads, 1, Subpage>(a, request, first, last, query);
+        }
+    }
+}
+
+template <class Math, int Heads, bool Subpage, int Queries, int Tile>
+void launch_paged_mqa_tiled(PagedMqaWorkArgs args, int device, hipStream_t stream) {
+    constexpr int threads = 256;
+    const int64_t upper_tokens = std::min<int64_t>(args.context.width, int64_t(args.table_cols) * args.page);
+    const uint64_t upper_tiles = (upper_tokens + 4 * Tile - 1) / (4 * Tile);
+    const dim3 full(unsigned(upper_tiles), unsigned(args.batch * ((args.next_n + Queries - 1) / Queries)), 1);
+    const auto kernel = args.prefix ? paged_mqa_logits_kv_reuse_kernel<Math, Heads, Subpage, false, Queries, Tile>
+                                    : paged_mqa_logits_kv_reuse_kernel<Math, Heads, Subpage, true, Queries, Tile>;
+    constexpr bool stage = (Subpage && Math::StageSubpages) || (Heads == 64 && Math::StageHighHeads);
+    constexpr int lds = stage ? 4 * 16 * 128 : 0;
+    const auto grid = paged_mqa_persistent_grid(full, Math::CtaKind, device, Heads, Queries);
+    hipLaunchKernelGGL(kernel, grid, dim3(threads), lds, stream, args);
+}
+
+template <class Math, int Heads, int Tile = 16>
+void launch_paged_mqa_pages(PagedMqaWorkArgs args, int device, hipStream_t stream) {
+    const auto launch = [&]<int Queries>() {
+        if (args.page < kPagedMqaWaveTile) {
+            launch_paged_mqa_tiled<Math, Heads, true, Queries, Tile>(args, device, stream);
+        } else {
+            launch_paged_mqa_tiled<Math, Heads, false, Queries, Tile>(args, device, stream);
+        }
+    };
+    // Four rows keep at most four Q fragments per row and lane.
+    // B16 uses four K steps per head tile, whereas INT8 and FP8 use two.
+    constexpr int q_fragments = ((Heads + 15) / 16) * (128 / Math::Step);
+    if constexpr (q_fragments <= 4) {
+        if (args.next_n > 2 && args.four_query_plan) {
+            launch.template operator()<4>();
+            return;
+        }
+    }
+    launch.template operator()<2>();
 }
 
 } // namespace deepgemm

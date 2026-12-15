@@ -10,7 +10,40 @@
 #include <climits>
 #include <optional>
 
+#include "paged_mqa_logits/persistent_work.cuh"
+
 namespace deepgemm {
+
+inline PagedMqaContext paged_mqa_context(const torch::Tensor& lengths, int width) {
+    return {lengths.data_ptr<int>(), lengths.dim() == 2 ? int(lengths.size(1)) : 0, width};
+}
+
+struct PagedMqaWorkArgs {
+    const uint8_t *q, *kv;
+    const float* weights;
+    const int* table;
+    const int64_t* prefix;
+    float* logits;
+    PagedMqaContext context;
+    int64_t kv_stride, table_stride;
+    int batch, next_n, page, page_shift, table_cols;
+    bool four_query_plan;
+};
+
+inline int64_t paged_mqa_plan_size(int batch, int next_n) {
+    const int64_t pair_plane = int64_t(batch) * ((next_n + 1) / 2) + 1;
+    const int64_t quad_plane = next_n > 2 ? int64_t(batch) * ((next_n + 3) / 4) + 1 : 0;
+    return 2 * (pair_plane + quad_plane);
+}
+
+torch::Tensor make_paged_mqa_plan(const torch::Tensor& context_lens, int next_n);
+
+torch::Tensor launch_paged_mqa_logits_scheduled(
+    const torch::Tensor& q, const torch::Tensor& kv_cache, const torch::Tensor& weights,
+    const torch::Tensor& context_lens, const torch::Tensor& block_table, const torch::Tensor& plan,
+    int width, const std::optional<torch::Tensor>& out, bool gfx938);
+
+void launch_paged_mqa_logits_fp8_scheduled(PagedMqaWorkArgs args, int heads, int device, hipStream_t stream);
 
 torch::Tensor launch_paged_mqa_logits(
     const torch::Tensor& q,
@@ -19,7 +52,6 @@ torch::Tensor launch_paged_mqa_logits(
     const torch::Tensor& context_lens,
     const torch::Tensor& block_table,
     int max_model_len,
-    bool clean_logits,
     const std::optional<torch::Tensor>& out);
 
 torch::Tensor launch_paged_mqa_logits_fp8_gfx936(
@@ -29,7 +61,6 @@ torch::Tensor launch_paged_mqa_logits_fp8_gfx936(
     const torch::Tensor& context_lens,
     const torch::Tensor& block_table,
     int max_model_len,
-    bool clean_logits,
     const std::optional<torch::Tensor>& out);
 
 torch::Tensor launch_paged_mqa_logits_fp8_gfx938(
@@ -39,7 +70,6 @@ torch::Tensor launch_paged_mqa_logits_fp8_gfx938(
     const torch::Tensor& context_lens,
     const torch::Tensor& block_table,
     int max_model_len,
-    bool clean_logits,
     const std::optional<torch::Tensor>& out);
 
 inline bool paged_mqa_logits_has_packed_fp8_pages(
@@ -68,7 +98,6 @@ struct PagedMqaFp4Args {
     const int* sf;
     const int* lens;
     const int* table;
-    const int* schedule;
     const float* weights;
     float* output;
     int64_t kv_stride;
@@ -78,16 +107,19 @@ struct PagedMqaFp4Args {
     int heads;
     int width;
     int table_shift;
-    int rows_per_request;
-    int routes;
     int schedule_ctas;
-    bool paired;
-    bool small_kernel;
+    bool direct;
+    int rows = 0;
+    const int64_t* request_plan = nullptr;
+    const int* indices = nullptr;
 };
 
-void launch_paged_mqa_fp4_metadata(
-    const int* lens, int* schedule, int rows, int rows_per_request, int ctas, hipStream_t stream);
-void launch_paged_mqa_fp4_fp16(PagedMqaFp4Args args, int device, hipStream_t stream);
-void launch_paged_mqa_fp4_fp8(PagedMqaFp4Args args, int device, hipStream_t stream);
+// Header, request starts, query-span descriptors, work prefix and CTA boundaries.
+void launch_paged_mqa_fp4_metadata(const int* lens, const int* indices, int64_t* plan,
+                                   int rows, int ctas, hipStream_t stream);
+
+void launch_paged_mqa_fp4_fp16(PagedMqaFp4Args args, hipStream_t stream);
+
+void launch_paged_mqa_fp4_fp8(PagedMqaFp4Args args, hipStream_t stream);
 
 } // namespace deepgemm

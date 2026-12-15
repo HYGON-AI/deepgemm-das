@@ -12,7 +12,7 @@ torch::Tensor launch_paged_mqa_logits_prefill(
     const torch::Tensor& q, const torch::Tensor& fused_kv_cache,
     const torch::Tensor& weights, const torch::Tensor& context_lens,
     const torch::Tensor& block_table,
-    int64_t max_context_len, bool clean_logits);
+    int64_t max_context_len);
 
 namespace detail {
 

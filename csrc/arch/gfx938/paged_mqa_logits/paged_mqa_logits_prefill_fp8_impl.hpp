@@ -54,12 +54,6 @@ __device__ __forceinline__ void paged_mqa_logits_prefill_fp8_vector_device(
     // This branch is CTA-uniform and derived from all 32 endpoints, so it
     // remains valid for graph replay with nonmonotonic or changed lengths.
     if (col_start >= tile_max_len) {
-        for (int index = tid; index < Rows * Cols; index += Threads) {
-            const int row = row_start + index / Cols, col = col_start + index % Cols;
-            if (row < tokens && col < max_context_len) {
-                logits[static_cast<int64_t>(row) * max_context_len + col] = -INFINITY;
-            }
-        }
         return;
     }
 
@@ -194,19 +188,22 @@ __device__ __forceinline__ void paged_mqa_logits_prefill_fp8_vector_device(
         for (int index = tid * 4; index < Rows * 64; index += Threads * 4) {
             const int row = index / 64, local_col = index % 64;
             const int col = half * 64 + local_col;
-            if (row_start + row < tokens && col_start + col < max_context_len) {
+            const int row_end = ::min(max_context_len, lengths[row]);
+            if (row_start + row < tokens && col_start + col < row_end) {
                 fp32x4 value = *reinterpret_cast<const fp32x4*>(&shared.output[row][local_col]);
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    value[j] = col_start + col + j < lengths[row] ? value[j] * scales[col + j] : -INFINITY;
+                    value[j] *= scales[col + j];
                 }
                 auto* output = logits + static_cast<int64_t>(row_start + row) * max_context_len + col_start + col;
-                if (max_context_len % 4 == 0 && col_start + col + 3 < max_context_len) {
+                if (max_context_len % 4 == 0 && col_start + col + 3 < row_end) {
                     *reinterpret_cast<fp32x4*>(output) = value;
                 } else {
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        if (col_start + col + j < max_context_len) output[j] = value[j];
+                        if (col_start + col + j < row_end) {
+                            output[j] = value[j];
+                        }
                     }
                 }
             }
@@ -318,19 +315,6 @@ __device__ __forceinline__ void paged_mqa_logits_prefill_fp8_mls_device(
     const bool active_tile = __ballot(length > col_start) != 0;
     const bool full_tile = __ballot(lane < valid_rows && length < col_start + valid_cols) == 0;
     if (!active_tile) {
-        for (int row = wave; row < valid_rows; row += 4) {
-            for (int col = lane * 4; col < valid_cols; col += 256) {
-                auto* output = logits + static_cast<int64_t>(row_start + row) * max_context_len + col_start + col;
-                if (EvenCols || (max_context_len % 4 == 0 && col + 3 < valid_cols)) {
-                    *reinterpret_cast<fp32x4*>(output) = fp32x4{-INFINITY, -INFINITY, -INFINITY, -INFINITY};
-                } else {
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        if (col + j < valid_cols) output[j] = -INFINITY;
-                    }
-                }
-            }
-        }
         return;
     }
     f8x16_t key[4][2] = {};
@@ -495,38 +479,29 @@ __device__ __forceinline__ void paged_mqa_logits_prefill_fp8_mls_device(
     #pragma unroll
     for (int m = 0; m < 4; ++m) {
         const int producer_row = lane % 16;
-        int row_length = max_context_len;
-        if (!full_tile) {
-            row_length = __shfl(length, m * 16 + producer_row);
-        }
         #pragma unroll
         for (int n = 0; n < 4; ++n) {
             const int producer_col = n * 16 + lane / 16 * 4;
-            fp32x4 value = sums[m][n] * scales[n];
-            if (!full_tile) {
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    if (col_start + wave * 64 + producer_col + j >= row_length) {
-                        value[j] = -INFINITY;
-                    }
-                }
-            }
+            const fp32x4 value = sums[m][n] * scales[n];
             output_lds[wave * 256 + producer_row * 16 + (producer_col ^ (producer_row * 4)) / 4] = value;
         }
         __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const int row = r * 4 + lane / 16, col = (lane % 16) * 4;
-            if (m * 16 + row < valid_rows && wave * 64 + col < valid_cols) {
+            const int row_end = full_tile ? valid_cols : ::min(valid_cols, __shfl(length, m * 16 + row) - col_start);
+            if (m * 16 + row < valid_rows && wave * 64 + col < row_end) {
                 const fp32x4 value = output_lds[wave * 256 + row * 16 + (col ^ (row * 4)) / 4];
                 auto* output = logits + static_cast<int64_t>(row_start + m * 16 + row) * max_context_len +
                                col_start + wave * 64 + col;
-                if (EvenCols || (max_context_len % 4 == 0 && wave * 64 + col + 3 < valid_cols)) {
+                if ((EvenCols || max_context_len % 4 == 0) && wave * 64 + col + 3 < row_end) {
                     *reinterpret_cast<fp32x4*>(output) = value;
                 } else {
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        if (wave * 64 + col + j < valid_cols) output[j] = value[j];
+                        if (wave * 64 + col + j < row_end) {
+                            output[j] = value[j];
+                        }
                     }
                 }
             }

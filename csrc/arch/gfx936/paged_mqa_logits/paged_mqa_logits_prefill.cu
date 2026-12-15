@@ -62,7 +62,7 @@ torch::Tensor launch_paged_mqa_logits_prefill(
     const torch::Tensor& q, const torch::Tensor& fused_kv_cache,
     const torch::Tensor& weights, const torch::Tensor& context_lens,
     const torch::Tensor& block_table,
-    int64_t max_context_len, bool clean_logits) {
+    int64_t max_context_len) {
     TORCH_CHECK(q.is_cuda(), "prefix prefill requires GPU tensors");
     const c10::cuda::CUDAGuard guard(q.device());
     for (const auto* tensor : {&fused_kv_cache, &weights, &context_lens, &block_table}) {
@@ -121,7 +121,6 @@ torch::Tensor launch_paged_mqa_logits_prefill(
     // never depend on context_lens values, so in-place graph updates are safe.
     auto logits = torch::empty({tokens, max_context_len}, q.options().dtype(torch::kFloat32));
     if (tokens == 0 || max_context_len == 0) return logits;
-    (void)clean_logits;  // Every output, including the causal tail, is written.
     if (fp8) {
 #if defined(DEEPGEMM_ENABLE_GFX938)
         detail::launch_paged_mqa_logits_prefill_fp8(

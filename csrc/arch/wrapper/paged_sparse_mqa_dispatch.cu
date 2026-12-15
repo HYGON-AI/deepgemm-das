@@ -5,7 +5,6 @@
 #include "paged_mqa_logits/paged_sparse_mqa.h"
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
-#include <ATen/MemoryOverlap.h>
 #include <climits>
 #include <string>
 
@@ -14,8 +13,9 @@ static void sparse_mqa_check_tensor(const torch::Tensor& t, const torch::Tensor&
                                     const char* name) {
     TORCH_CHECK(t.is_cuda() && t.device() == ref.device(), name, ": expected same GPU device");
     TORCH_CHECK(t.scalar_type() == type && t.dim() == ndim, name, ": invalid dtype or rank");
-    for (auto stride : t.strides())
+    for (auto stride : t.strides()) {
         TORCH_CHECK(stride >= 0, name, ": negative stride");
+    }
 }
 
 static hipDeviceProp_t sparse_mqa_device_properties(int device) {
@@ -64,9 +64,26 @@ static bool sparse_mqa_fp4_type(at::ScalarType type) {
     return type != at::ScalarType::Float8_e4m3fn;
 }
 
-static torch::Tensor make_paged_sparse_mqa_plan(const PagedSparseMqaMapping& mapping, const torch::Tensor& lens) {
-    const int chunks = (mapping.capacity * mapping.block + 1023) / 1024;
-    auto metadata = torch::empty({(int64_t(mapping.rows) * (mapping.capacity + 1 + chunks) + 4) * 8},
+static int64_t paged_sparse_mqa_metadata_bytes(int64_t rows, int64_t capacity, int64_t block) {
+    const auto chunk_tokens = kPagedSparseMqaTileTokens * kPagedSparseMqaReuseTiles;
+    const int64_t chunks = (capacity * block + chunk_tokens - 1) / chunk_tokens;
+    return (rows * (2 * capacity + 4 + chunks) + 4) * sizeof(int64_t);
+}
+
+torch::Tensor get_paged_sparse_mqa_logits_metadata(const torch::Tensor& lens, const torch::Tensor& table,
+                                                   const torch::Tensor& indices, int64_t page,
+                                                   const torch::Tensor& candidates, at::ScalarType dtype,
+                                                   int64_t block) {
+    const auto rows = lens.dim() == 1 ? lens : lens.view({-1});
+    auto mapping = sparse_mqa_mapping(rows, table, candidates, page, block);
+    sparse_mqa_check_tensor(indices, lens, at::kInt, 1, "indices");
+    TORCH_CHECK(indices.size(0) == mapping.rows, "indices must have one request id per row");
+    mapping.indices = indices.data_ptr<int>();
+    mapping.indices_stride = indices.stride(0);
+    sparse_mqa_fp4_type(dtype);
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(lens.device());
+    sparse_mqa_device_properties(lens.get_device());
+    auto metadata = torch::empty({paged_sparse_mqa_metadata_bytes(mapping.rows, mapping.capacity, block)},
                                  lens.options().dtype(at::kByte));
     if (mapping.rows) {
 #if DEEPGEMM_HAS_GFX93X
@@ -80,110 +97,50 @@ static torch::Tensor make_paged_sparse_mqa_plan(const PagedSparseMqaMapping& map
     return metadata;
 }
 
-torch::Tensor get_paged_sparse_mqa_logits_metadata(const torch::Tensor& lens, const torch::Tensor& table,
-                                                   const torch::Tensor& indices, int64_t page,
-                                                   const torch::Tensor& candidates, at::ScalarType dtype,
-                                                   int64_t block) {
-    auto mapping = sparse_mqa_mapping(lens, table, candidates, page, block);
-    sparse_mqa_check_tensor(indices, lens, at::kInt, 1, "indices");
-    TORCH_CHECK(indices.size(0) == mapping.rows, "indices must have one request id per row");
-    sparse_mqa_fp4_type(dtype);
-    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(lens.device());
-    sparse_mqa_device_properties(lens.get_device());
-    return make_paged_sparse_mqa_plan(mapping, lens);
-}
-
-torch::Tensor fp8_fp4_paged_sparse_mqa_logits(const torch::Tensor& q, const torch::Tensor& sf, const torch::Tensor& kv,
-                                              const torch::Tensor& weights,
-                                              const std::optional<torch::Tensor>& metadata, int64_t capacity,
-                                              int64_t block, const std::optional<torch::Tensor>& lens,
-                                              const std::optional<torch::Tensor>& candidates,
-                                              const std::optional<torch::Tensor>& output,
-                                              const std::optional<torch::Tensor>& table,
-                                              const std::optional<bool>& mask_tail) {
-    TORCH_CHECK(q.is_cuda() && (q.dim() == 3 || q.dim() == 4), "q must be GPU [R,1,H,D] or [R,H,D]");
-    const bool fp4 = sparse_mqa_fp4_type(q.scalar_type());
-    const int64_t rows = q.size(0), heads = q.size(-2), payload = fp4 ? 64 : 128;
-    TORCH_CHECK(q.size(-1) == payload && q.stride(-1) == 1 && (q.dim() == 3 || q.size(1) == 1), "invalid q layout");
+torch::Tensor fp8_fp4_paged_sparse_mqa_logits(
+    const std::tuple<torch::Tensor, std::optional<torch::Tensor>>& q, const torch::Tensor& kv,
+    const torch::Tensor& weights, const torch::Tensor& metadata, int64_t capacity, int64_t block) {
+    const auto& [data, scales] = q;
+    TORCH_CHECK(data.is_cuda() && data.dim() == 4 && data.size(1) == 1, "q must be GPU [B,1,H,D]");
+    const bool fp4 = sparse_mqa_fp4_type(data.scalar_type());
+    const int64_t rows = data.size(0), heads = data.size(2), payload = fp4 ? 64 : 128;
+    TORCH_CHECK(data.size(3) == payload && data.stride(3) == 1, "invalid q layout");
     TORCH_CHECK(heads >= 4 && heads <= 32 && heads % 4 == 0, "H must be 4..32 in steps of 4");
-    TORCH_CHECK(sf.dim() == 2 || sf.dim() == 3, "q scales must be [R,H] or [R,1,H]");
-    sparse_mqa_check_tensor(sf, q, at::kInt, sf.dim(), "q scales");
-    TORCH_CHECK(sf.size(0) == rows && sf.size(-1) == heads && (sf.dim() == 2 || sf.size(1) == 1),
-                "invalid q scales shape");
-    sparse_mqa_check_tensor(weights, q, at::kFloat, 2, "weights");
+    TORCH_CHECK(scales && scales->sizes() == data.sizes().slice(0, 3), "q scales must be [B,1,H]");
+    const auto& sf = *scales;
+    sparse_mqa_check_tensor(sf, data, at::kInt, 3, "q scales");
+    sparse_mqa_check_tensor(weights, data, at::kFloat, 2, "weights");
     TORCH_CHECK(weights.size(0) == rows && weights.size(1) == heads, "weights must be [R,H]");
-    sparse_mqa_check_tensor(kv, q, at::kByte, 4, "KV");
+    sparse_mqa_check_tensor(kv, data, at::kByte, 4, "KV");
     const int64_t page = kv.size(1);
     sparse_mqa_check_dimensions(rows, capacity, block, page);
     TORCH_CHECK(kv.size(2) == 1 && kv.size(3) == payload + 4 && kv.stride(3) == 1 && kv.stride(1) == payload + 4 &&
                     kv.stride(0) >= page * (payload + 4),
                 "KV must have page-local payload/scales storage with optional page padding");
-    TORCH_CHECK(lens.has_value() == candidates.has_value(), "supply context_lens and candidates together");
-    const bool create_metadata = !metadata.has_value(), tail = mask_tail.value_or(lens.has_value());
-    TORCH_CHECK(!tail || lens.has_value(), "tail masking requires context_lens and candidates");
-    TORCH_CHECK(create_metadata == table.has_value(), "block_table is required only for metadata=None");
-    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(q.device());
-    const auto props = sparse_mqa_device_properties(q.get_device());
+    sparse_mqa_check_tensor(metadata, data, at::kByte, 1, "paged sparse metadata");
+    TORCH_CHECK(metadata.is_contiguous() && metadata.numel() == paged_sparse_mqa_metadata_bytes(rows, capacity, block),
+                "invalid paged sparse metadata shape or strides");
+
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(data.device());
+    const auto props = sparse_mqa_device_properties(data.get_device());
     const bool use_fp8_mmac = std::string(props.gcnArchName).rfind("gfx938", 0) == 0;
-    torch::Tensor generated_metadata;
+    auto out = torch::empty({rows, capacity * block}, data.options().dtype(at::kFloat));
     PagedSparseMqaArgs a{};
     a.mapping.rows = rows;
     a.mapping.capacity = capacity;
     a.mapping.page = page;
     a.mapping.block = block;
-    if (create_metadata) {
-        TORCH_CHECK(lens.has_value(), "metadata=None requires context_lens and candidates");
-        a.mapping = sparse_mqa_mapping(*lens, *table, *candidates, page, block);
-        TORCH_CHECK(lens->device() == q.device() && a.mapping.rows == rows && a.mapping.capacity == capacity,
-                    "mapping does not match q/capacity");
-        generated_metadata = make_paged_sparse_mqa_plan(a.mapping, *lens);
-        a.metadata = reinterpret_cast<const int64_t*>(generated_metadata.data_ptr());
-    } else {
-        sparse_mqa_check_tensor(*metadata, q, at::kByte, metadata->dim(), "HCU sparse metadata");
-        constexpr int reuse = 16;
-        const int64_t chunks =
-            (capacity * block + kPagedSparseMqaTileTokens * reuse - 1) / (kPagedSparseMqaTileTokens * reuse);
-        const bool compact_meta = metadata->dim() == 1 && metadata->numel() == (rows * (capacity + 1 + chunks) + 4) * 8;
-        TORCH_CHECK(metadata->is_contiguous() && compact_meta, "invalid HCU sparse metadata shape or strides");
-        a.metadata = reinterpret_cast<const int64_t*>(metadata->data_ptr());
-    }
-    if (lens) {
-        sparse_mqa_check_tensor(*lens, q, at::kInt, 1, "context_lens");
-        sparse_mqa_check_tensor(*candidates, q, at::kInt, 2, "candidates");
-        TORCH_CHECK(lens->size(0) == rows && candidates->size(0) == rows && candidates->size(1) == capacity &&
-                        candidates->stride(1) == 1,
-                    "invalid tail input shape/stride");
-        a.mapping.lens = lens->data_ptr<int>();
-        a.mapping.lens_stride = lens->stride(0);
-        a.mapping.candidates = candidates->data_ptr<int>();
-        a.mapping.candidate_stride = candidates->stride(0);
-    }
-    auto out = output.value_or(torch::Tensor());
-    if (!output)
-        out = torch::empty({rows, capacity * block}, q.options().dtype(at::kFloat));
-    sparse_mqa_check_tensor(out, q, at::kFloat, 2, "output");
-    TORCH_CHECK(out.size(0) == rows && out.size(1) == capacity * block && out.stride(1) == 1 &&
-                    out.stride(0) >= capacity * block,
-                "output must be [R,M*block] with a nonoverlapping row stride");
-    for (const auto& input : {q, sf, kv, weights})
-        at::assert_no_overlap(out, input);
-    if (lens) {
-        at::assert_no_overlap(out, *lens);
-        at::assert_no_overlap(out, *candidates);
-    }
-    if (table)
-        at::assert_no_overlap(out, *table);
-    if (metadata)
-        at::assert_no_overlap(out, *metadata);
-    if (!rows)
+    a.metadata = reinterpret_cast<const int64_t*>(metadata.data_ptr());
+    if (!rows) {
         return out;
-    a.q = reinterpret_cast<const uint8_t*>(q.data_ptr());
+    }
+    a.q = reinterpret_cast<const uint8_t*>(data.data_ptr());
     a.kv = kv.data_ptr<uint8_t>();
     a.scales = reinterpret_cast<const uint32_t*>(sf.data_ptr());
     a.weights = weights.data_ptr<float>();
     a.out = out.data_ptr<float>();
-    a.q_row = q.stride(0);
-    a.q_head = q.stride(-2);
+    a.q_row = data.stride(0);
+    a.q_head = data.stride(-2);
     a.sf_row = sf.stride(0);
     a.sf_head = sf.stride(-1);
     a.weight_row = weights.stride(0);
@@ -193,20 +150,19 @@ torch::Tensor fp8_fp4_paged_sparse_mqa_logits(const torch::Tensor& q, const torc
     a.out_row = out.stride(0);
     a.heads = heads;
     a.tiles_per_row = (capacity * block + kPagedSparseMqaTileTokens - 1) / kPagedSparseMqaTileTokens;
-    a.mask_tail = tail;
     TORCH_CHECK(uint64_t(rows) * a.tiles_per_row <= UINT_MAX, "sparse MQA grid is too large");
     const auto stream = at::hip::getCurrentHIPStream();
     const int page_shift = (page & (page - 1)) ? -1 : __builtin_ctz(unsigned(page));
     const PagedSparseMqaAddressArgs args{a, block == 8 ? 3 : 4, page_shift};
     if (use_fp8_mmac) {
 #if defined(DEEPGEMM_ENABLE_GFX938)
-        launch_paged_sparse_mqa_fp8(args, fp4, q.get_device(), stream);
+        launch_paged_sparse_mqa_fp8(args, fp4, data.get_device(), stream);
 #else
         TORCH_CHECK(false, "FP8 requires a gfx938 build");
 #endif
     } else {
 #if DEEPGEMM_HAS_GFX93X
-        launch_paged_sparse_mqa_bf16(args, fp4, q.get_device(), stream);
+        launch_paged_sparse_mqa_b16(args, fp4, data.get_device(), stream);
 #else
         ::deepgemm::arch::unsupported("fp8_fp4_paged_sparse_mqa_logits");
 #endif
@@ -214,4 +170,5 @@ torch::Tensor fp8_fp4_paged_sparse_mqa_logits(const torch::Tensor& q, const torc
     TORCH_CHECK(hipGetLastError() == hipSuccess, "paged sparse scorer launch failed");
     return out;
 }
+
 } // namespace deepgemm

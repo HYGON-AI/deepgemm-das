@@ -53,12 +53,6 @@ __global__ __launch_bounds__(256) void paged_mqa_logits_prefill_int8_kernel(
     // This branch is CTA-uniform and derived from all 32 endpoints, so it
     // remains valid for graph replay with nonmonotonic or changed lengths.
     if (col_start >= tile_max_len) {
-        for (int index = tid; index < Rows * Cols; index += Threads) {
-            const int row = row_start + index / Cols, col = col_start + index % Cols;
-            if (row < tokens && col < max_context_len) {
-                logits[static_cast<int64_t>(row) * max_context_len + col] = -INFINITY;
-            }
-        }
         return;
     }
 
@@ -206,8 +200,7 @@ __global__ __launch_bounds__(256) void paged_mqa_logits_prefill_int8_kernel(
                 for (int j = 0; j < 4; ++j) {
                     const int col = wave * 64 + half * 32 + n * 16 + lane / 16 + j * 4;
                     shared.output[wave][producer_row][n * 16 + lane / 16 + j * 4] =
-                        col_start + col < lengths[m * 16 + producer_row]
-                            ? result[m][half * 2 + n][j] * scales[col] : -INFINITY;
+                        result[m][half * 2 + n][j] * scales[col];
                 }
             }
             // Each wave owns a private transpose tile. Retire LDS producers and
@@ -218,16 +211,19 @@ __global__ __launch_bounds__(256) void paged_mqa_logits_prefill_int8_kernel(
                 const int row = m * 16 + r * 8 + lane / 8;
                 const int local_col = (lane % 8) * 4;
                 const int col = wave * 64 + half * 32 + local_col;
-                if (row_start + row < tokens && col_start + col < max_context_len) {
+                const int row_end = ::min(max_context_len, lengths[row]);
+                if (row_start + row < tokens && col_start + col < row_end) {
                     const fp32x4 value = *reinterpret_cast<const fp32x4*>(
                         &shared.output[wave][r * 8 + lane / 8][local_col]);
                     auto* output = logits + static_cast<int64_t>(row_start + row) * max_context_len + col_start + col;
-                    if (max_context_len % 4 == 0 && col_start + col + 3 < max_context_len) {
+                    if (max_context_len % 4 == 0 && col_start + col + 3 < row_end) {
                         *reinterpret_cast<fp32x4*>(output) = value;
                     } else {
                         #pragma unroll
                         for (int j = 0; j < 4; ++j) {
-                            if (col_start + col + j < max_context_len) output[j] = value[j];
+                            if (col_start + col + j < row_end) {
+                                output[j] = value[j];
+                            }
                         }
                     }
                 }

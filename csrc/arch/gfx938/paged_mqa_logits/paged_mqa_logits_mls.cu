@@ -8,6 +8,7 @@ namespace deepgemm {
 __device__ __forceinline__ void load_mls_tile(const uint8_t* src, uint8_t* dst) {
     matrix_load_128x16_b8_t(dst, make_mls_128x16_b8_srsrc(src, 128, 0));
 }
+
 __device__ __forceinline__ deepgemm::f8x16_t read_mls_tile(uint8_t* data) {
     return __builtin_bit_cast(deepgemm::f8x16_t, ds_read_matrix_trans_b8(data));
 }
@@ -37,12 +38,9 @@ __device__ __forceinline__ void score_mls(
     constexpr uint64_t kv_stride = Page * 132;
     auto* out = a.logits + uint64_t(query_row) * output_stride;
     const int* page_table = a.table + uint64_t(batch) * a.table_stride;
-    const int length = a.context[batch];
+    const int length = a.context.limit(batch, query, next_n);
     int first = first_tile * tile_tokens;
     if (first >= length) {
-        if (!Persistent && a.clean && threadIdx.x < tile_tokens &&
-            uint64_t(first) + threadIdx.x < a.width)
-            out[first + threadIdx.x] = -INFINITY;
         return;
     }
 
@@ -105,14 +103,15 @@ __device__ __forceinline__ void score_mls(
         }
         PAGED_MQA_MLS_WAIT("s_waitcnt lgkmcnt(0)");
         const int n = wave_first + lane;
-        if (lane < wave_tokens && n < a.width && ((!Persistent && a.clean) || n < length)) {
-            out[n] = n < length - next_n + query + 1 ?
-                result[wave * wave_tokens + lane] * scale : -INFINITY;
+        if (lane < wave_tokens && n < length) {
+            out[n] = result[wave * wave_tokens + lane] * scale;
         }
-        if constexpr (!Persistent)
+        if constexpr (!Persistent) {
             break;
-        if (++first_tile >= last_tile)
+        }
+        if (++first_tile >= last_tile) {
             break;
+        }
         first = first_tile * tile_tokens;
         page = read_page(first + wave * wave_tokens);
     }
@@ -124,19 +123,16 @@ template <int Heads, int Tiles, bool SingleQuery>
 __global__ __launch_bounds__(256) void paged_mqa_logits_fp8(PagedMqaFp8PackedArgs a) {
 #if defined(__gfx938__)
     if constexpr (SingleQuery) {
-        a.query_shift = 0;
-        if (!a.clean) {
-            PagedMqaWorkRange work(a.context, a.width, 64 * Tiles, a.batch_size);
-            int batch, first, last;
-            while (work.next(batch, first, last)) {
-                score_mls<Heads, Tiles, true>(a, batch, first, last, 0);
-                __syncthreads();
-            }
-            return;
+        PagedMqaWorkRange work(a.context.data, a.width, 64 * Tiles, a.batch_size);
+        int batch, first, last;
+        while (work.next(batch, first, last)) {
+            score_mls<Heads, Tiles, true>(a, batch, first, last, 0);
+            __syncthreads();
         }
+    } else {
+        const int query = blockIdx.x & ((1 << a.query_shift) - 1);
+        score_mls<Heads, Tiles, false>(a, blockIdx.y, blockIdx.x >> a.query_shift, 0, query);
     }
-    const int query = blockIdx.x & ((1 << a.query_shift) - 1);
-    score_mls<Heads, Tiles, false>(a, blockIdx.y, blockIdx.x >> a.query_shift, 0, query);
 #endif
 }
 

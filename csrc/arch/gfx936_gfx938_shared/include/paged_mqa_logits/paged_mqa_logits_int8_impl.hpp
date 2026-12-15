@@ -36,7 +36,7 @@ template <typename Element, int kNextN = 1, int kNumHeads = 64, int kHeadDim = 1
 __device__ __forceinline__ void
 paged_mqa_logits_int8_persistent_tile_loop(const Element* q, const Element* kv_block, const float* kv_block_scales, const float* weights,
                         const uint64_t kv_cache_stride_bytes, const uint64_t logits_stride,
-                      const uint64_t block_table_stride, const int* context_lens, float* logits, const int* block_table,
+                      const uint64_t block_table_stride, PagedMqaContext context_lens, float* logits, const int* block_table,
                       int work_batch, int work_first, int work_last) {
     static_assert(kNextN == 1, "Persistent tile reuse supports R=1");
     const int& warp_idx = threadIdx.x / 64;
@@ -67,7 +67,7 @@ paged_mqa_logits_int8_persistent_tile_loop(const Element* q, const Element* kv_b
     int q_idx = work_batch;
     int start_kv_idx = work_first * kNumWarps * PAGES_PER_WARP;
     int kv_idx = start_kv_idx + warp_idx * PAGES_PER_WARP;
-    int context_len = context_lens[q_idx];
+    int context_len = context_lens.extent<kNextN>(q_idx);
     int num_kv = ceil_div(context_len, BLOCK_KV);
 
     // Calculate logits KV block offset in advance
@@ -322,11 +322,8 @@ paged_mqa_logits_int8_persistent_tile_loop(const Element* q, const Element* kv_b
 
         // Store into the global memory
         auto seq_kv_offset = base_seq_kv_offset + lane_idx;
-        if (lane_idx < kTokensPerWarp && seq_kv_offset < context_len - (kNextN - next_n) + 1) {
+        if (lane_idx < kTokensPerWarp && seq_kv_offset < context_lens.limit<kNextN>(q_idx, next_n, context_len)) {
             logits[base_logits_offset + seq_kv_offset] = permuted_result;
-        } else if (lane_idx < kTokensPerWarp && seq_kv_offset < logits_stride &&
-                   (seq_kv_offset < context_len)) {
-            logits[base_logits_offset + seq_kv_offset] = -INFINITY;
         }
 
         start_kv_idx += kNumWarps * PAGES_PER_WARP;
@@ -341,20 +338,17 @@ template <typename Element, int kNextN = 1, int kNumHeads = 64, int kHeadDim = 1
           int kNumWarps = 4, int kTokensPerWarp = BLOCK_KV>
 __device__ __forceinline__ void paged_mqa_logits_int8_load_pages(const Element* q, const Element* kv_block, const float* kv_block_scales, const float* weights,
                       const int batch_size, const int num_kv_blocks, const uint64_t kv_cache_stride_bytes, const uint64_t logits_stride,
-                      const uint64_t block_table_stride, const int* context_lens, float* logits, const int* block_table,
-                      bool clean_logits) {
+                      const uint64_t block_table_stride, PagedMqaContext context_lens, float* logits, const int* block_table) {
     if constexpr (kNextN == 1) {
-        if (!clean_logits) {
-            PagedMqaWorkRange work(context_lens, logits_stride, kNumWarps * kTokensPerWarp, batch_size);
-            int work_batch, work_first, work_last;
-            while (work.next(work_batch, work_first, work_last)) {
-                paged_mqa_logits_int8_persistent_tile_loop<Element, kNextN, kNumHeads, kHeadDim, BLOCK_KV, kBatchSplit, kNumWarps, kTokensPerWarp>(
-                    q, kv_block, kv_block_scales, weights, kv_cache_stride_bytes, logits_stride,
-                    block_table_stride, context_lens, logits, block_table, work_batch, work_first, work_last);
-                __syncthreads(); // Q/KV LDS may be reused by the next request.
-            }
-            return;
+        PagedMqaWorkRange work(context_lens.data, context_lens.width, kNumWarps * kTokensPerWarp, batch_size);
+        int work_batch, work_first, work_last;
+        while (work.next(work_batch, work_first, work_last)) {
+            paged_mqa_logits_int8_persistent_tile_loop<Element, kNextN, kNumHeads, kHeadDim, BLOCK_KV, kBatchSplit, kNumWarps, kTokensPerWarp>(
+                q, kv_block, kv_block_scales, weights, kv_cache_stride_bytes, logits_stride,
+                block_table_stride, context_lens, logits, block_table, work_batch, work_first, work_last);
+            __syncthreads(); // Q/KV LDS may be reused by the next request.
         }
+        return;
     }
 
     const int& warp_idx = threadIdx.x / 64;
@@ -385,7 +379,7 @@ __device__ __forceinline__ void paged_mqa_logits_int8_load_pages(const Element* 
     int q_idx = blockIdx.y;
     int start_kv_idx = blockIdx.x / kNextN * kNumWarps * PAGES_PER_WARP;
     int kv_idx = start_kv_idx + warp_idx * PAGES_PER_WARP;
-    int context_len = context_lens[q_idx];
+    int context_len = context_lens.extent<kNextN>(q_idx);
     int num_kv = ceil_div(context_len, BLOCK_KV);
 
     // Calculate logits KV block offset in advance
@@ -393,11 +387,6 @@ __device__ __forceinline__ void paged_mqa_logits_int8_load_pages(const Element* 
     auto base_seq_kv_offset = kv_idx * BLOCK_KV;
 
     if (start_kv_idx >= num_kv) {
-        if (!clean_logits) return;
-        const uint64_t fill_offset = base_logits_offset + base_seq_kv_offset + lane_idx;
-        if (lane_idx < kTokensPerWarp && base_seq_kv_offset + lane_idx < logits_stride) {
-            logits[fill_offset] = -INFINITY;
-        }
         return;
     }
 
@@ -492,11 +481,6 @@ __device__ __forceinline__ void paged_mqa_logits_int8_load_pages(const Element* 
 
     // shared data loading complete, invalid warps return in advance
     if (kv_idx >= num_kv) {
-        if (!clean_logits) return;
-        const uint64_t fill_offset = base_logits_offset + base_seq_kv_offset + lane_idx;
-        if (lane_idx < kTokensPerWarp && base_seq_kv_offset + lane_idx < logits_stride) {
-            logits[fill_offset] = -INFINITY;
-        }
         return;
     }
 
@@ -672,11 +656,8 @@ __device__ __forceinline__ void paged_mqa_logits_int8_load_pages(const Element* 
 
     // Store into the global memory
     auto seq_kv_offset = base_seq_kv_offset + lane_idx;
-    if (lane_idx < kTokensPerWarp && seq_kv_offset < context_len - (kNextN - next_n) + 1) {
+    if (lane_idx < kTokensPerWarp && seq_kv_offset < context_lens.limit<kNextN>(q_idx, next_n, context_len)) {
         logits[base_logits_offset + seq_kv_offset] = permuted_result;
-    } else if (lane_idx < kTokensPerWarp && seq_kv_offset < logits_stride &&
-               (clean_logits || seq_kv_offset < context_len)) {
-        logits[base_logits_offset + seq_kv_offset] = -INFINITY;
     }
 }
 
@@ -696,10 +677,9 @@ __device__ __forceinline__ void paged_mqa_logits_int8_reuse_kv(const Element* q,
                                          const uint64_t kv_cache_stride_bytes,
                                          const uint64_t logits_stride,
                                          const uint64_t block_table_stride,
-                                         const int* context_lens,
+                                         PagedMqaContext context_lens,
                                          float* logits,
-                                         const int* block_table,
-                                         bool clean_logits) {
+                                         const int* block_table) {
     constexpr int K_TILE = 64;
     constexpr int Q_TILE = 16;
     constexpr int KV_TILE = 16;
@@ -721,18 +701,10 @@ __device__ __forceinline__ void paged_mqa_logits_int8_reuse_kv(const Element* q,
     const int lane_idx = threadIdx.x % WARP_SIZE_GPU;
     const int t_id = threadIdx.x;
     const int q_idx = blockIdx.y;
-    const int context_len = context_lens[q_idx];
+    const int context_len = context_lens.extent<kNextN>(q_idx);
     const int num_kv = ceil_div(context_len, BLOCK_KV);
     const int cta_seq_kv_offset = blockIdx.x * kTokensPerCta;
     if (cta_seq_kv_offset >= num_kv * BLOCK_KV) {
-        if (!clean_logits) return;
-        #pragma unroll
-        for (int next_n = 0; next_n < kNextN; ++next_n) {
-            const int seq_kv_offset = cta_seq_kv_offset + t_id;
-            if (seq_kv_offset < logits_stride) {
-                logits[q_idx * kNextN * logits_stride + next_n * logits_stride + seq_kv_offset] = -INFINITY;
-            }
-        }
         return;
     }
 
@@ -857,11 +829,8 @@ __device__ __forceinline__ void paged_mqa_logits_int8_reuse_kv(const Element* q,
             if (lane_idx < KV_TILE) {
                 const int seq_kv_offset = seq_kv_tile_offset + lane_idx;
                 const uint64_t base_logits_offset = q_idx * kNextN * logits_stride + next_n * logits_stride;
-                if (tile_valid && seq_kv_offset < context_len - (kNextN - next_n) + 1) {
+                if (tile_valid && seq_kv_offset < context_lens.limit<kNextN>(q_idx, next_n, context_len)) {
                     logits[base_logits_offset + seq_kv_offset] = sum;
-                } else if (seq_kv_offset < logits_stride &&
-                           (clean_logits || seq_kv_offset < context_len)) {
-                    logits[base_logits_offset + seq_kv_offset] = -INFINITY;
                 }
             }
         }
@@ -873,7 +842,7 @@ template <typename Element, int kNextN = 1, int kNumHeads = 64, int kHeadDim = 1
 __device__ __forceinline__ void paged_mqa_logits_int8_load_subpages(const Element* q, const Element* kv_block, const float* kv_block_scales,
                                   const float* weights, const int, const int, const uint64_t kv_cache_stride_bytes,
                                   const uint64_t logits_stride, const uint64_t block_table_stride,
-                                  const int* context_lens, float* logits, const int* block_table, bool clean_logits) {
+                                  PagedMqaContext context_lens, float* logits, const int* block_table) {
     const int& warp_idx = threadIdx.x / 64;
     const int& lane_idx = threadIdx.x % 64;
     const int& t_id = threadIdx.x;
@@ -900,7 +869,7 @@ __device__ __forceinline__ void paged_mqa_logits_int8_load_subpages(const Elemen
     int q_idx = blockIdx.y;
     int start_kv_idx = blockIdx.x / kNextN * kNumWarps * PAGES_PER_WARP;
     int warp_kv_idx = start_kv_idx + warp_idx * PAGES_PER_WARP;
-    int context_len = context_lens[q_idx];
+    int context_len = context_lens.extent<kNextN>(q_idx);
     int num_kv = ceil_div(context_len, BLOCK_KV);
     const bool full_warp = warp_kv_idx + PAGES_PER_WARP <= num_kv;
 
@@ -908,14 +877,6 @@ __device__ __forceinline__ void paged_mqa_logits_int8_load_subpages(const Elemen
     auto base_seq_kv_offset = warp_kv_idx * BLOCK_KV;
 
     if (start_kv_idx >= num_kv) {
-        if (!clean_logits) return;
-#pragma unroll
-        for (int offset = 0; offset < kTokensPerWarp; offset += WARP_SIZE_GPU) {
-            auto seq_kv_offset = base_seq_kv_offset + offset + lane_idx;
-            if (seq_kv_offset < logits_stride) {
-                logits[base_logits_offset + seq_kv_offset] = -INFINITY;
-            }
-        }
         return;
     }
 
@@ -1027,14 +988,6 @@ __device__ __forceinline__ void paged_mqa_logits_int8_load_subpages(const Elemen
     __syncthreads();
 
     if (warp_kv_idx >= num_kv) {
-        if (!clean_logits) return;
-#pragma unroll
-        for (int offset = 0; offset < kTokensPerWarp; offset += WARP_SIZE_GPU) {
-            auto seq_kv_offset = base_seq_kv_offset + offset + lane_idx;
-            if (seq_kv_offset < logits_stride) {
-                logits[base_logits_offset + seq_kv_offset] = -INFINITY;
-            }
-        }
         return;
     }
 
@@ -1230,10 +1183,8 @@ __device__ __forceinline__ void paged_mqa_logits_int8_load_subpages(const Elemen
     float permuted_result = smem_write_back[lane_idx];
 
     auto seq_kv_offset = base_seq_kv_offset + lane_idx;
-    if (seq_kv_offset < context_len - (kNextN - next_n) + 1) {
+    if (seq_kv_offset < context_lens.limit<kNextN>(q_idx, next_n, context_len)) {
         logits[base_logits_offset + seq_kv_offset] = permuted_result;
-    } else if (clean_logits || seq_kv_offset < context_len) {
-        logits[base_logits_offset + seq_kv_offset] = -INFINITY;
     }
 }
 
@@ -1242,18 +1193,18 @@ template <typename Element, int Next, int Heads, int Page>
 __attribute__((amdgpu_flat_work_group_size(1, 512)))
 __global__ void paged_mqa_logits_int8(const Element* q, const Element* kv, const float* kv_scales, const float* weights,
     int batch, int num_pages, uint64_t kv_stride, uint64_t logits_stride, uint64_t table_stride,
-    const int* lens, float* logits, const int* block_table, bool clean) {
+    PagedMqaContext lens, float* logits, const int* block_table) {
     constexpr int Warps = kPagedMqaWarps;
     constexpr int TokensPerWave = kPagedMqaTokensPerWave;
     if constexpr (Page < 16) {
         paged_mqa_logits_int8_load_subpages<Element, Next, Heads, 128, Page, TokensPerWave, Warps>(
-            q, kv, kv_scales, weights, batch, num_pages, kv_stride, logits_stride, table_stride, lens, logits, block_table, clean);
+            q, kv, kv_scales, weights, batch, num_pages, kv_stride, logits_stride, table_stride, lens, logits, block_table);
     } else if constexpr (paged_mqa_i8_reuses_kv<Next, Heads, Page>) {
         paged_mqa_logits_int8_reuse_kv<Element, Next, Heads, 128, Page>(
-            q, kv, kv_scales, weights, batch, num_pages, kv_stride, logits_stride, table_stride, lens, logits, block_table, clean);
+            q, kv, kv_scales, weights, batch, num_pages, kv_stride, logits_stride, table_stride, lens, logits, block_table);
     } else {
         paged_mqa_logits_int8_load_pages<Element, Next, Heads, 128, Page, Page * Warps, Warps, TokensPerWave>(
-            q, kv, kv_scales, weights, batch, num_pages, kv_stride, logits_stride, table_stride, lens, logits, block_table, clean);
+            q, kv, kv_scales, weights, batch, num_pages, kv_stride, logits_stride, table_stride, lens, logits, block_table);
     }
 }
 

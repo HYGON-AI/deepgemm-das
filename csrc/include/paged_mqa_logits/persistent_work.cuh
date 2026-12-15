@@ -8,6 +8,44 @@
 
 namespace deepgemm {
 
+// Legacy callers supply one final extent per request. The two-stage API
+// supplies one length per query.
+struct PagedMqaContext {
+    const int* data;
+    int stride;
+    int width;
+
+    template <int NextN>
+    __device__ __forceinline__ int extent(int request) const {
+        if constexpr (NextN > 1) {
+            if (stride) {
+                const int* lengths = data + int64_t(request) * stride;
+                int end = lengths[0];
+                #pragma unroll
+                for (int i = 1; i < NextN; ++i) {
+                    end = ::max(end, lengths[i]);
+                }
+                return end;
+            }
+        }
+        return data[request];
+    }
+
+    template <int NextN>
+    __device__ __forceinline__ int limit(int request, int query, int extent) const {
+        if constexpr (NextN == 1) {
+            return ::min(extent, width);
+        }
+        return ::min(width, stride ? data[int64_t(request) * stride + query]
+                                  : extent - (NextN - query - 1));
+    }
+
+    __device__ __forceinline__ int limit(int request, int query, int next_n) const {
+        return ::min(width, stride ? data[int64_t(request) * stride + query]
+                                  : data[request] - (next_n - query - 1));
+    }
+};
+
 // Each wave independently maps this CTA's balanced, contiguous range of valid
 // tiles onto requests. Device lengths are read on every graph replay; no host
 // readback, external metadata, atomics or extra LDS are required.

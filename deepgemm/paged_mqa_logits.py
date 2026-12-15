@@ -10,39 +10,6 @@ import torch
 from . import op
 
 
-def paged_mqa_logits(
-    q: torch.Tensor,
-    fused_kv_cache: torch.Tensor,
-    weights: torch.Tensor,
-    context_lens: torch.Tensor,
-    block_table: torch.Tensor,
-    max_model_len: int,
-    *,
-    out: Optional[torch.Tensor] = None,
-    clean_logits: bool = True,
-    is_prefill: bool = False,
-) -> torch.Tensor:
-    """Return FP32 logits with causal masking.
-
-    With ``is_prefill=False`` and ``clean_logits=False``, positions at or beyond
-    each context length are unspecified. Valid logits and causal masking inside
-    the context are identical to the clean path. Launch geometry depends only on
-    tensor metadata, so device context lengths may change during graph replay.
-
-    Prefix prefill on gfx938 supports E4M3FN FP8 Q and FP8 KV bytes
-    in a packed uint8 cache. INT8 Q and packed INT8 KV remain available on
-    gfx936/gfx938. The prefill launcher selects by Q and KV dtype.
-    Both paths take one context length per query and a shared block table;
-    Q scales must be folded into weights. Launch parameters depend only on
-    tensor metadata and remain fixed during Graph replay. Supplied ``out``
-    is supported with ``is_prefill=False``.
-    """
-    return op.paged_mqa_logits(
-        q, fused_kv_cache, weights, context_lens, block_table, max_model_len,
-        out, clean_logits, is_prefill=is_prefill,
-    )
-
-
 def page_mqa_logits_sparse_mask(
     q: torch.Tensor,
     fused_kv_cache: torch.Tensor,
@@ -132,86 +99,59 @@ def get_paged_sparse_mqa_logits_metadata(
 
 
 def fp8_fp4_paged_sparse_mqa_logits(
-    q: tuple[torch.Tensor, torch.Tensor],
+    q: tuple[torch.Tensor, Optional[torch.Tensor]],
     kv_cache: torch.Tensor,
     weights: torch.Tensor,
-    metadata: Optional[torch.Tensor],
+    metadata: torch.Tensor,
     num_max_sparse_blocks: int,
     sparse_block_kv: int,
-    *,
-    context_lens: Optional[torch.Tensor] = None,
-    sparse_kv_block_indices: Optional[torch.Tensor] = None,
-    output: Optional[torch.Tensor] = None,
-    block_table: Optional[torch.Tensor] = None,
-    mask_tail: Optional[bool] = None,
 ) -> torch.Tensor:
-    """Return FP32 candidate-slot logits for group32 MXFP4/MXFP8, D=128.
+    """Score whole candidate blocks with HCU metadata and FP32 weights/logits.
 
-    Q contains the payload and packed UE8M0 scales. Weights are FP32.
-    The architecture selects BF16 or FP8 computation internally, with
-    complete exceptional-scale arithmetic.
-    With context lengths and candidates, partial tails are masked unless
-    mask_tail=False; unused candidate slots are always -inf.
-    If metadata is None, supply block_table, context_lens and candidates:
-    the same metadata producer runs before compute inside this call.
+    Unused candidate slots are unspecified. A selected block is written in full.
     """
-    if not isinstance(q, (tuple, list)) or len(q) != 2:
-        raise TypeError("q must be (payload, packed UE8M0 scales)")
     return op.fp8_fp4_paged_sparse_mqa_logits(
-        q[0], q[1], kv_cache, weights, metadata, num_max_sparse_blocks,
-        sparse_block_kv, context_lens, sparse_kv_block_indices, output,
-        block_table, mask_tail,
+        q, kv_cache, weights, metadata, num_max_sparse_blocks, sparse_block_kv,
     )
 
 
-sparse_fp8_fp4_paged_mqa_logits = fp8_fp4_paged_sparse_mqa_logits
-
-
-def get_paged_mqa_logits_fp4_metadata(
+def get_paged_mqa_logits_metadata(
     context_lens: torch.Tensor,
-    block_kv: int = 64,
+    block_kv: int,
     num_sms: Optional[int] = None,
-    rows_per_request: int = 1,
+    indices: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Build the fp8_fp4_paged_mqa_logits schedule with graph-live lengths.
+    """Plan int32 [B,next_n] lengths or an MXFP4 request stream with indices.
 
-    num_sms, if supplied, is the physical CU count; the persistent CTA count
-    is selected internally. Requests contain rows_per_request consecutive rows.
+    num_sms is accepted for compatibility. The device determines the CTA budget.
+    Capture this producer with the scorer when lengths or request indices change
+    between graph replays.
     """
-    return op.get_paged_mqa_logits_fp4_metadata(context_lens, block_kv, num_sms, rows_per_request)
+    return op.get_paged_mqa_logits_metadata(context_lens, block_kv, num_sms, indices)
 
 
 def fp8_fp4_paged_mqa_logits(
-    q: tuple[torch.Tensor, torch.Tensor],
+    q: tuple[torch.Tensor, Optional[torch.Tensor]],
     kv_cache: torch.Tensor,
     weights: torch.Tensor,
     context_lens: torch.Tensor,
     block_table: torch.Tensor,
-    schedule_meta: Optional[torch.Tensor] = None,
-    max_context_len: Optional[int] = None,
+    schedule_meta: Optional[torch.Tensor],
+    max_context_len: int,
+    indices: Optional[torch.Tensor] = None,
     *,
-    table_block_size: int = 64,
-    out: Optional[torch.Tensor] = None,
-    rows_per_request: int = 1,
+    is_prefill: bool = False,
 ) -> torch.Tensor:
-    """FP32 logits for packed MXFP4 Q/K, H16/32/64, D128, page64.
+    """Score paged Q/K with FP32 weights/logits and one length per query.
 
-    q=(payload, packed UE8M0 scales). This LightOp-compatible subset currently
-    excludes NV MXFP8, other head dimensions/pages and varlen indices. Weights
-    and logits are FP32. A KV page stores 4096 payload bytes followed by 256
-    scale bytes, viewed as uint8 [pages,64,1,68] or [pages,4352]. A table entry
-    addresses 64 physical slots (dense) or 8 slots (candidates). Grouping with
-    rows_per_request>1 requires table_block_size=64 and H<=32; rows within a
-    request share the table. Columns beyond the visible context/table are
-    left untouched. Graph replay may update tensor values; request grouping
-    and tensor shapes stay fixed. Schedule metadata must be generated for the
-    same row grouping; shapes fitting one CTA per CU use a direct grid instead.
+    For MXFP4, supply packed Q scales. Adjacent equal indices group MXFP4
+    queries for KV reuse. For ordinary FP8,
+    INT8, BF16 and FP16, supply Q scales as None and use fixed next_n.
+    Passing schedule_meta=None prepares scheduling as needed. is_prefill selects the
+    existing prefix kernels on HCU.
+    Only positions within the causal prefix of each query are defined.
     """
-    if not isinstance(q, (tuple, list)) or len(q) != 2:
-        raise TypeError("q must be (packed FP4 payload, UE8M0 scales)")
-    if max_context_len is None:
-        max_context_len = block_table.shape[1] * table_block_size
     return op.fp8_fp4_paged_mqa_logits(
-        q[0], q[1], kv_cache, weights, context_lens, block_table,
-        schedule_meta, max_context_len, table_block_size, out, rows_per_request,
+        q, kv_cache, weights, context_lens, block_table, schedule_meta, max_context_len,
+        indices, is_prefill=is_prefill,
     )

@@ -32,12 +32,10 @@ void launch_packed_fp8_as_fp16(
     const torch::Tensor& context,
     const torch::Tensor& tables,
     torch::Tensor& output,
-    int max_len,
-    bool clean_logits) {
+    int max_len) {
     const int batch = q.size(0), next = q.size(1), heads = q.size(2);
     const int table_width = tables.size(1);
-    const int64_t launch_tokens = clean_logits ? max_len :
-        std::min<int64_t>(max_len, int64_t(table_width) * 64);
+    const int64_t launch_tokens = std::min<int64_t>(max_len, int64_t(table_width) * 64);
     const auto stream = at::hip::getCurrentHIPStream();
     const auto* q_bytes = static_cast<const uint8_t*>(q.data_ptr());
     const auto* kv = cache.data_ptr<uint8_t>();
@@ -48,13 +46,13 @@ void launch_packed_fp8_as_fp16(
     const dim3 grid(((launch_tokens + 255) / 256) * next, batch), block(256);
     const auto* query = qwork.data_ptr<at::Half>();
     const auto* weight = weights.data_ptr<float>();
-    const auto* lengths = context.data_ptr<int>();
+    const auto lengths = paged_mqa_context(context, max_len);
     const auto* pages = tables.data_ptr<int>();
     auto* logits = output.data_ptr<float>();
     const auto launch = [&]<int H, int R>() {
         hipLaunchKernelGGL((paged_mqa_logits_fp8_kv<H, R>), grid, block, 0, stream,
                            reinterpret_cast<const uint16_t*>(query), kv, weight, lengths, pages,
-                           logits, max_len, table_width, clean_logits);
+                           logits, max_len, table_width);
     };
     const auto dispatch_next = [&]<int H>() {
         if (next == 1) {
@@ -81,7 +79,6 @@ torch::Tensor launch_paged_mqa_logits_fp8_gfx936(
     const torch::Tensor& context_lens,
     const torch::Tensor& block_table,
     int max_model_len,
-    bool clean_logits,
     const std::optional<torch::Tensor>& out) {
     const auto next_n = q.size(1);
     const auto batch = q.size(0);
@@ -92,15 +89,12 @@ torch::Tensor launch_paged_mqa_logits_fp8_gfx936(
     if (packed) {
         const bool small_single = batch == 1 &&
             (next_n == 1 || cache.size(0) * 64 <= max_model_len / 2);
-        const bool small_clean_grid = clean_logits && next_n == 1 && batch >= 2 && batch <= 8 &&
-            max_model_len >= 8192 && max_model_len <= 16384 && max_model_len % 64 == 0 &&
-            paged_mqa_logits_fp8_aligned(q, cache);
-        if (!regular || small_single || small_clean_grid) {
+        if (!regular || small_single) {
             check_paged_mqa_logits_fp8_packed_layout(q, cache, block_table);
             auto logits = out ? *out :
                 torch::empty({batch * next_n, max_model_len}, q.options().dtype(torch::kFloat));
             launch_packed_fp8_as_fp16(
-                q, cache, weights, context_lens, block_table, logits, max_model_len, clean_logits);
+                q, cache, weights, context_lens, block_table, logits, max_model_len);
             const auto error = hipGetLastError();
             TORCH_CHECK(error == hipSuccess, "paged_mqa_logits launch: ", hipGetErrorString(error));
             return logits;
@@ -109,7 +103,7 @@ torch::Tensor launch_paged_mqa_logits_fp8_gfx936(
 
     // Expand FP8 KV inside the BF16 kernel and convert only Q here.
     return launch_paged_mqa_logits(
-        q.to(at::kBFloat16), cache, weights, context_lens, block_table, max_model_len, clean_logits, out);
+        q.to(at::kBFloat16), cache, weights, context_lens, block_table, max_model_len, out);
 }
 
 } // namespace deepgemm
