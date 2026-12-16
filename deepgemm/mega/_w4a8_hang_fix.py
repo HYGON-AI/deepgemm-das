@@ -1,18 +1,21 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: MIT
 
-"""Eager-only lifetime management for the opt-in W4A8_HANG_FIX=1 entry.
+"""Eager-only lifetime management for the default W4A8 hang-fix entry.
 
-Set the variable on every rank before constructing SymmBuffer. This path uses
-BM64/dispatch48, cached control and prefix chunks of 16 tokens. Supported shapes:
-H5120/IH2304/topk6 with EP4 (48), EP8 (48, 52, or 56), or EP16 (24 experts/rank),
-and H6144/IH2048/topk8 with EP16 (16 or 17 experts/rank). The first shape retains
-NG3 and E/P=8/16; the second uses the original NG1/2/4 and pre-pull policy.
-EP16 defaults to min(3 * CU, 240) CTAs; EP4/EP8 retain 240. W4A8_GRID overrides
-either within [49, 240]. IPC and fabric use the same transport as the owner.
-Two complete workspaces protect late CTAs and peer reads;
-their memory cost is intentional and confined to this experimental entry.
-Calls must pair mega_moe_preprocess with fp8_mega_moe on one CUDA stream.
+Enabled by default (when W4A8_HANG_FIX is unset) on all supported BM64 configs
+for legacy W4A8 (e.g. gfx936 default and gfx938 with DG_W4A8_MLS=0). Set
+W4A8_HANG_FIX=0 on every rank before constructing SymmBuffer to opt out (e.g.
+for CUDA Graph capture), or W4A8_HANG_FIX=1 to require it strictly. This path
+uses BM64/dispatch48, cached control and prefix chunks of 16 tokens. Supported
+shapes: H5120/IH2304/topk6 with EP4 (48), EP8 (48, 52, or 56), or EP16 (24
+experts/rank), and H6144/IH2048/topk8 with EP16 (16 or 17 experts/rank). The
+first shape retains NG3 and E/P=8/16; the second uses the original NG1/2/4 and
+pre-pull policy. EP16 defaults to min(3 * CU, 240) CTAs; EP4/EP8 retain 240.
+W4A8_GRID overrides either within [49, 240]. IPC and fabric use the same
+transport as the owner. Two complete workspaces protect late CTAs and peer
+reads; their memory cost is intentional and confined to this legacy hang-fix
+entry. Calls must pair mega_moe_preprocess with fp8_mega_moe on one CUDA stream.
 Python epoch/slot selection cannot be replayed by a captured graph.
 """
 import weakref

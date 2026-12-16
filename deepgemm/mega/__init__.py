@@ -31,6 +31,10 @@ from .mega_moe import (
     decode_phased_build_enabled,
     decode_phased_max_cap,
     set_megamoe_w8a8_decode_opt_max_tokens,
+    w4a8_mls_build_enabled,
+    w4a8_mls_enabled_for_config,
+    set_megamoe_w4a8_mls_max_tokens,
+    w4a8_hang_fix_enabled_for_config,
 )
 
 __all__ = [
@@ -48,4 +52,8 @@ __all__ = [
     "decode_phased_build_enabled",
     "decode_phased_max_cap",
     "set_megamoe_w8a8_decode_opt_max_tokens",
+    "w4a8_mls_build_enabled",
+    "w4a8_mls_enabled_for_config",
+    "set_megamoe_w4a8_mls_max_tokens",
+    "w4a8_hang_fix_enabled_for_config",
 ]

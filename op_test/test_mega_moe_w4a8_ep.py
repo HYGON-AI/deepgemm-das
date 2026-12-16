@@ -39,9 +39,14 @@ Env:
     W4A8_TOKEN_MODE             full | decode | prefill | default | specific
     W4A8_LOCAL_TOKENS           specific 模式的 per-rank token，逗号分隔
     W4A8_NUM_RANKS              CLI 未传 ranks 时的默认值 (4)
-    W4A8_H / W4A8_IH            5120 / 2304 或 6144 / 2048
-    DG_LOCAL_EXPERTS            每 rank expert 数 (48；新形状用 16)
-    DG_NUM_TOPK                 topk (6；新形状用 8)
+    DG_MEGA_NNODES              节点数 (1；双机 2×16 设 2)
+    DG_MEGA_NODE_RANK           本机节点编号 (0..DG_MEGA_NNODES-1)
+    DG_MEGA_PEER_MEMORY         ipc (默认) | rpc (跨机超节点必需)
+    DG_TEST_SHAPE               可选 "H,IH,topk,num_experts"（与 W8A8 脚本对齐，优先于下方四项）
+    W4A8_H / W4A8_IH            5120 / 2304 或 6144 / 2048（MLS 支持任意 256 对齐）
+    DG_LOCAL_EXPERTS            每 rank expert 数 (48；EP16=24，EP32=12，V4.2=16)
+    DG_NUM_TOPK                 topk (6；DSpark=3，V4.2=8)
+    DG_DEEPEP_BUFFER_BYTES      DeepEP normal NVL buffer（默认 2e9；EP32 自动升至 4e9）
     DG_TEST_HOT_RANKS           热点目的 rank 列表，逗号分隔；保持原合并权重分布
     DG_TEST_HOT_RATIO           热点接收量目标倍数 (1.75)，校验实测在 1.5..2.0
     DG_TEST_SEED_OFFSET         每轮随机种子偏移 (0)
@@ -62,7 +67,7 @@ Env:
     W4A8_CSV_DIR                CSV 输出目录 (default: op_test/results)
     DG_HANG_WATCHDOG_S          watchdog snapshot interval in seconds; unset disables sampling
     DG_WATCHDOG_DIR             watchdog output directory
-    MASTER_PORT                 多轮 sweep 时自动错开
+    MASTER_ADDR / MASTER_PORT   多机 rendezvous 地址/起始端口（多轮 sweep 时端口自动 +case_i）
 """
 from __future__ import annotations
 
@@ -143,7 +148,10 @@ NORMAL_MODE_TOKEN_THRESHOLD = int(
 CHECK_RST = os.environ.get("CHECK_RST", "true").strip().lower() in (
     "1", "true", "yes", "on",
 )
-DEEPEP_BUFFER_BYTES = int(2.0e9)
+_DEEPEP_BUFFER_BYTES_ENV = os.environ.get("DG_DEEPEP_BUFFER_BYTES", "").strip()
+DEEPEP_BUFFER_BYTES = (
+    int(float(_DEEPEP_BUFFER_BYTES_ENV)) if _DEEPEP_BUFFER_BYTES_ENV else int(2.0e9)
+)
 DEEPEP_CONFIG = (24, 8, 256)  # legacy positional fallback
 DEEPEP_EXPERT_ALIGNMENT = 256
 ACTIVATION_CLAMP = float(os.environ.get("DG_W4A8_CLAMP", "10"))
@@ -867,12 +875,14 @@ def _emit_case_result(row: dict) -> None:
 # ---------------------------------------------------------------------------
 # Per-rank driver
 # ---------------------------------------------------------------------------
-def ep_per_rank(rank, num_ranks, num_experts, top_k, tokens, hidden_size,
-                intermediate_size, async_mode):
-    os.environ["MASTER_ADDR"] = "localhost"
-    os.environ["MASTER_PORT"] = os.environ.get("MASTER_PORT", "29511")
+def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
+                intermediate_size, async_mode, rank_offset=0):
+    local_device = local_rank
+    rank = rank_offset + local_rank
+    os.environ.setdefault("MASTER_ADDR", "localhost")
+    os.environ.setdefault("MASTER_PORT", "29511")
+    torch.cuda.set_device(local_device)
     dist.init_process_group("nccl", rank=rank, world_size=num_ranks)
-    torch.cuda.set_device(rank)
     group = dist.group.WORLD
 
     tokens_local = tokens // num_ranks
@@ -887,7 +897,13 @@ def ep_per_rank(rank, num_ranks, num_experts, top_k, tokens, hidden_size,
         assert all(int(x.item()) == UT_STAGE for x in _stage_all), (
             f"rank {rank}: W4A8_UT_STAGE mismatch across ranks: "
             f"{[int(x.item()) for x in _stage_all]}")
-    print(f"[rank {rank}] W4A8 EP tokens_local={tokens_local} experts={num_experts} "
+    peer_mem = (
+        os.environ.get("DG_MEGA_PEER_MEMORY")
+        or os.environ.get("MEGAMOE_HCU_PEER_MEMORY")
+        or "ipc"
+    )
+    print(f"[rank {rank}] W4A8 EP local_dev={local_device} peer_mem={peer_mem} "
+          f"tokens_local={tokens_local} experts={num_experts} "
           f"local_e={num_local_experts} H={hidden_size} IH={intermediate_size} "
           f"topk={top_k} check={int(CHECK_RST)} clamp={ACTIVATION_CLAMP} "
           f"fast_math={FAST_MATH} golden_act="
@@ -1045,8 +1061,13 @@ def ep_per_rank(rank, num_ranks, num_experts, top_k, tokens, hidden_size,
     if CHECK_RST:
         if tokens_local >= NORMAL_MODE_TOKEN_THRESHOLD:
             gold_tag = "normal+contiguous"
+            nvl_bytes = (
+                DEEPEP_BUFFER_BYTES
+                if _DEEPEP_BUFFER_BYTES_ENV
+                else (int(4.0e9) if num_ranks >= 32 else DEEPEP_BUFFER_BYTES)
+            )
             buffer = deep_ep.Buffer(
-                group, num_nvl_bytes=DEEPEP_BUFFER_BYTES, num_rdma_bytes=0,
+                group, num_nvl_bytes=nvl_bytes, num_rdma_bytes=0,
                 low_latency_mode=False,
                 num_qps_per_rank=FRAMEWORK_DEEPEP_QPS,
                 explicitly_destroy=True,
@@ -1166,11 +1187,13 @@ def ep_per_rank(rank, num_ranks, num_experts, top_k, tokens, hidden_size,
             golden_ms = float(t_ref["median"])
             speedup = golden_ms / fused_ms if fused_ms > 0 else 0.0
         else:
-            passed, max_abs, all_pass = True, 0.0, True
+            passed, max_abs = True, 0.0
             golden_ms, speedup = None, None
             print(f"[rank {rank}] y min={y.min().item():.6f} max={y.max().item():.6f} "
                   f"finite={finite}", flush=True)
-            all_pass = all_pass and finite
+            flag = torch.tensor([1 if finite else 0], device=device, dtype=torch.int32)
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+            all_pass = int(flag.item()) == 1
 
         # W8A8-aligned extra correctness iterations with the same inputs.
         for ci in range(max(0, CORRECTNESS_ITERS - 1)):
@@ -1198,9 +1221,10 @@ def ep_per_rank(rank, num_ranks, num_experts, top_k, tokens, hidden_size,
             )
             print(f"[rank {rank}] dumped -> {DUMP_DIR}", flush=True)
 
-        if rank == 0:
+        if local_device == 0:
+            tag = "[RESULT]" if rank == 0 else f"[RESULT rank={rank}]"
             print(
-                f"[RESULT] local_tokens={tokens_local} gold={gold_tag} "
+                f"{tag} local_tokens={tokens_local} gold={gold_tag} "
                 f"pass={int(all_pass)} check={int(CHECK_RST)} "
                 f"golden_ms={'' if golden_ms is None else round(golden_ms, 3)} "
                 f"fused_ms={fused_ms:.3f} "
@@ -1233,23 +1257,64 @@ def ep_per_rank(rank, num_ranks, num_experts, top_k, tokens, hidden_size,
 # ---------------------------------------------------------------------------
 # CLI / token modes / CSV (aligned with the mega-moe reference test)
 # ---------------------------------------------------------------------------
-def test_w4a8_low_latency_ep(num_ranks: int, local_tokens: int = 64):
-    hidden_size = int(os.environ.get("W4A8_H", "5120"))
-    intermediate_size = int(os.environ.get("W4A8_IH", "2304"))
-    local_experts = int(os.environ.get("DG_LOCAL_EXPERTS", "48"))
-    top_k = int(os.environ.get("DG_NUM_TOPK", "6"))
-    if (hidden_size, intermediate_size, top_k) not in (
-            (5120, 2304, 6), (5120, 2304, 3), (6144, 2048, 8)):
+def _resolve_multinode_plan(num_ranks: int):
+    """Resolve multi-node supernode launch parameters (aligned with test_mega_moe_fp8.py)."""
+    nnodes = int(os.environ.get("DG_MEGA_NNODES", "1"))
+    node_rank = int(os.environ.get("DG_MEGA_NODE_RANK", "0"))
+    if nnodes < 1:
+        raise SystemExit(f"DG_MEGA_NNODES must be >= 1, got {nnodes}")
+    if not (0 <= node_rank < nnodes):
         raise SystemExit(
-            f"deepgemm W4A8 supports (H, IH, topk) = (5120, 2304, 6) and "
-            f"(6144, 2048, 8), got {hidden_size}/{intermediate_size}/{top_k}"
+            f"DG_MEGA_NODE_RANK={node_rank} must be in [0, {nnodes})"
         )
-    num_experts = num_ranks * local_experts
+    if num_ranks % nnodes != 0:
+        raise SystemExit(
+            f"num_ranks={num_ranks} must be divisible by DG_MEGA_NNODES={nnodes}"
+        )
+    local_nproc = num_ranks // nnodes
+    rank_offset = node_rank * local_nproc
+    return nnodes, node_rank, local_nproc, rank_offset
+
+
+def _resolve_shape_config(num_ranks: int):
+    """Resolve (H, IH, top_k, num_experts) from DG_TEST_SHAPE or W4A8_*/DG_* envs."""
+    shape_env = os.environ.get("DG_TEST_SHAPE", "").strip()
+    if shape_env:
+        parts = [int(v.strip()) for v in shape_env.split(",")]
+        if len(parts) != 4:
+            raise SystemExit(
+                f"DG_TEST_SHAPE must be 'hidden,ih,topk,num_experts', got {shape_env!r}"
+            )
+        hidden_size, intermediate_size, top_k, num_experts = parts
+        if num_experts <= 0 or num_experts % num_ranks != 0:
+            raise SystemExit(
+                f"DG_TEST_SHAPE num_experts={num_experts} must be positive and "
+                f"divisible by num_ranks={num_ranks}"
+            )
+    else:
+        hidden_size = int(os.environ.get("W4A8_H", "5120"))
+        intermediate_size = int(os.environ.get("W4A8_IH", "2304"))
+        local_experts = int(os.environ.get("DG_LOCAL_EXPERTS", "48"))
+        top_k = int(os.environ.get("DG_NUM_TOPK", "6"))
+        num_experts = num_ranks * local_experts
+    if not (hidden_size >= 256 and hidden_size % 256 == 0
+            and intermediate_size >= 256 and intermediate_size % 256 == 0
+            and 1 <= top_k <= 32):
+        raise SystemExit(
+            f"W4A8 MegaMoE requires 256-aligned H/IH >= 256 and 1 <= topk <= 32, "
+            f"got H={hidden_size}, IH={intermediate_size}, topk={top_k}"
+        )
+    return hidden_size, intermediate_size, top_k, num_experts
+
+
+def test_w4a8_low_latency_ep(num_ranks: int, local_tokens: int = 64):
+    _, _, local_nproc, rank_offset = _resolve_multinode_plan(num_ranks)
+    hidden_size, intermediate_size, top_k, num_experts = _resolve_shape_config(num_ranks)
     mp.spawn(
         ep_per_rank,
         args=(num_ranks, num_experts, top_k, num_ranks * local_tokens,
-              hidden_size, intermediate_size, True),
-        nprocs=num_ranks, join=True,
+              hidden_size, intermediate_size, True, rank_offset),
+        nprocs=local_nproc, join=True,
     )
 
 
@@ -1314,18 +1379,29 @@ def _geomean(vals):
 
 
 def run_token_mode(num_ranks: int, mode: str, cases) -> str:
+    nnodes, node_rank, local_nproc, rank_offset = _resolve_multinode_plan(num_ranks)
+    hidden_size, intermediate_size, top_k, num_experts = _resolve_shape_config(num_ranks)
     os.makedirs(CSV_DIR, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    csv_path = os.path.join(CSV_DIR, f"{mode}_{ts}.csv")
-    result_path = os.path.join(CSV_DIR, f".{mode}_{ts}_case.json")
+    node_suffix = f"_node{node_rank}" if nnodes > 1 else ""
+    csv_path = os.path.join(CSV_DIR, f"{mode}_{ts}{node_suffix}.csv")
+    result_path = os.path.join(CSV_DIR, f".{mode}_{ts}{node_suffix}_case.json")
     fieldnames = ["kind", "mode", "local_tokens", "gold", "status",
                   "golden_ms", "fused_ms", "speedup", "max_abs", "error"]
     rows = []
-    print(f"W4A8 EP (deepgemm) ranks={num_ranks} mode={mode} tokens={cases} "
-          f"check={int(CHECK_RST)} csv={csv_path} "
+    port_base = int(
+        os.environ.get("W4A8_PORT_BASE")
+        or os.environ.get("MASTER_PORT")
+        or "29520"
+    )
+    print(f"W4A8 EP (deepgemm) ranks={num_ranks} (nnodes={nnodes} node_rank={node_rank} "
+          f"local_nproc={local_nproc} rank_offset={rank_offset}) "
+          f"shape=({hidden_size},{intermediate_size},k={top_k},E={num_experts},"
+          f"epr={num_experts // num_ranks}) mode={mode} tokens={cases} "
+          f"check={int(CHECK_RST)} master={os.environ.get('MASTER_ADDR', 'localhost')}:{port_base} "
+          f"csv={csv_path} "
           f"HIP_VISIBLE_DEVICES={os.environ.get('HIP_VISIBLE_DEVICES', '<unset>')}",
           flush=True)
-    port_base = int(os.environ.get("W4A8_PORT_BASE", "29520"))
     for case_i, local_tokens in enumerate(cases):
         os.environ["MASTER_PORT"] = str(port_base + case_i)
         if os.path.exists(result_path):

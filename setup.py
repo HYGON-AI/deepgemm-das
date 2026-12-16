@@ -925,6 +925,9 @@ def _get_megamoe_extension(target_archs: Sequence[str]):
     mega_sources = [os.path.join('csrc', 'megamoe', 'mega_moe.cu')]
     source_archs = {}
     build_w4a8 = os.environ.get('DG_MEGA_BUILD_W4A8', '1') != '0'
+    build_w4a8_mls = 'gfx938' in target_archs and (
+        os.environ.get('DG_MEGA_BUILD_W4A8_MLS', '1' if build_w4a8 else '0') != '0'
+    )
     build_wfp4a8 = 'gfx938' in target_archs and (
         os.environ.get('DG_MEGA_BUILD_WFP4A8', '1' if build_w4a8 else '0') != '0'
     )
@@ -943,13 +946,13 @@ def _get_megamoe_extension(target_archs: Sequence[str]):
             for flags in (mega_cxx, mega_nvcc):
                 flags.append(f'-D{name}={value}')
             print(f'[setup] {name}={value}')
-    for mode, enabled in (('w4a8', build_w4a8), ('wfp4a8', build_wfp4a8)):
+    for mode, enabled in (('w4a8', build_w4a8), ('w4a8_mls', build_w4a8_mls), ('wfp4a8', build_wfp4a8)):
         for flags in (mega_cxx, mega_nvcc):
             flags.append(f'-DDG_MEGA_MEGAMOE_{mode.upper()}={int(enabled)}')
         if enabled:
             source = os.path.join('csrc', 'megamoe', f'mega_moe_{mode}.cu')
             mega_sources.append(source)
-            if mode == 'wfp4a8':
+            if mode in ('w4a8_mls', 'wfp4a8'):
                 source_archs[source] = ['gfx938']
         print(f'[setup] MegaMoE {mode.upper()} fused kernel ' + ('compiled in' if enabled else 'skipped'))
 

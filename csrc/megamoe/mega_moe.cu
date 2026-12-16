@@ -2178,6 +2178,11 @@ static pybind11::dict get_mega_moe_hip_build_config() {
     // not compiled in, so report the capability honestly.
     config["fabric_peer_memory"] = false;
 #endif
+#if defined(DG_MEGA_MEGAMOE_W4A8_MLS) && DG_MEGA_MEGAMOE_W4A8_MLS
+    config["w4a8_mls"] = true;
+#else
+    config["w4a8_mls"] = false;
+#endif
     config["fusion_boundary"] = "dispatch_pool_l1_swiglu_quant_l2_combine";
     return config;
 }
@@ -2201,6 +2206,11 @@ namespace deep_gemm::mega::w4a8 {
 void register_w4a8_bindings(pybind11::module& m);
 }
 #endif
+#if DG_MEGA_MEGAMOE_W4A8_MLS
+namespace deep_gemm::mega::w4a8_mls {
+void register_w4a8_mls_bindings(pybind11::module& m);
+}
+#endif
 #if DG_MEGA_MEGAMOE_WFP4A8
 namespace deep_gemm::mega::wfp4a8 {
 void register_wfp4a8_bindings(pybind11::module& m);
@@ -2212,6 +2222,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
 #if DG_MEGA_MEGAMOE_W4A8
     deep_gemm::mega::w4a8::register_w4a8_bindings(m);
+#endif
+#if DG_MEGA_MEGAMOE_W4A8_MLS
+    deep_gemm::mega::w4a8_mls::register_w4a8_mls_bindings(m);
 #endif
 #if DG_MEGA_MEGAMOE_WFP4A8
     deep_gemm::mega::wfp4a8::register_wfp4a8_bindings(m);
