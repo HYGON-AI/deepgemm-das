@@ -67,10 +67,15 @@ python3 -m pytest -q op_test/test_mqa_logits.py
 
 ### mHC 与 MegaMoE
 
-- `mega_mhc` / `mega_mhc_prepare_fn`：mHC 融合计算与可选 Fn 预打包，参数见 [Python 接口](deepgemm/mega_mhc.py)。
+- `mega_mhc` / `mega_mhc_prepare_fn`：mHC 融合计算与可选 Fn 预打包。prepare 返回的缓冲可以在同一批权重的多次调用间复用。`fn` 仍是必需入参。参数见 [Python 接口](deepgemm/mega_mhc.py) 与 [API 文档](<doc/deepgemm API 接口文档.md>)。
 - `deepgemm.mega`：提供对称缓冲区、权重准备与融合 MoE 接口，包含 FP8、INT8、W4A8 路径。通信、架构及多卡测试要求见 [MegaMoE 文档](megamoe/README.md)。
 
 详细算子参数与调用示例见 [API 文档](<doc/deepgemm API 接口文档.md>)。
+
+## 发布说明
+
+- Mega-MHC：`mega_mhc_prepare_fn` 改为返回形状 `(H/32, 4, 3, 64, 2, 4)` 的连续 BF16 tensor。旧版 flat buffer 会被拒绝，并提示重新 prepare。
+- Mega-MHC：`MEGA_MHC_LAUNCH` 试验模式退出。默认的 main + reduce 两段式发射是唯一路径。
 
 ## 差异
 
