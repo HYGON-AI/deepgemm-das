@@ -17,6 +17,7 @@ The implementation follows the SM90 MegaMoE single-kernel flow, with:
 
 import math
 import os
+import weakref
 import torch
 import torch.distributed as dist
 from types import SimpleNamespace
@@ -1372,13 +1373,16 @@ def _w4a8_sf_div16(sf: torch.Tensor) -> torch.Tensor:
     """
     ver = -1 if sf.is_inference() else sf._version
     key = (sf.data_ptr(), ver, tuple(sf.shape), sf.dtype)
-    cached = _W4A8_SF_DIV16_CACHE.get(key)
-    if cached is not None:
-        if os.environ.get("DG_SF_DIV16_LOG") == "1":
-            print(f"[sf_div16] HIT  ptr={key[0]:#x} ver={key[1]}", flush=True)
-        return cached
+    entry = _W4A8_SF_DIV16_CACHE.get(key)
+    if entry is not None:
+        sf_ref, cached = entry
+        if sf_ref() is sf:
+            if os.environ.get("DG_SF_DIV16_LOG") == "1":
+                print(f"[sf_div16] HIT  ptr={key[0]:#x} ver={key[1]}", flush=True)
+            return cached
+        _W4A8_SF_DIV16_CACHE.pop(key, None)
     div = (sf / 16.0).contiguous()
-    _W4A8_SF_DIV16_CACHE[key] = div
+    _W4A8_SF_DIV16_CACHE[key] = (weakref.ref(sf), div)
     _W4A8_SF_DIV16_KEYS.append(key)
     while len(_W4A8_SF_DIV16_KEYS) > 4:
         _W4A8_SF_DIV16_CACHE.pop(_W4A8_SF_DIV16_KEYS.pop(0), None)
@@ -1413,11 +1417,18 @@ def _w4a8_mls_repack_cached(
         l2_w.data_ptr(), -1 if l2_w.is_inference() else l2_w._version, tuple(l2_w.shape),
         l2_sf.data_ptr(), -1 if l2_sf.is_inference() else l2_sf._version,
     )
-    cached = _W4A8_MLS_REPACK_CACHE.get(key)
-    if cached is not None:
-        return cached
+    entry = _W4A8_MLS_REPACK_CACHE.get(key)
+    if entry is not None:
+        refs, cached = entry
+        if (refs[0]() is l1_w and refs[1]() is l1_sf
+                and refs[2]() is l2_w and refs[3]() is l2_sf):
+            return cached
+        _W4A8_MLS_REPACK_CACHE.pop(key, None)
     repacked = _C.w4a8_mls_repack_weights(l1_w, l1_sf, l2_w, l2_sf)
-    _W4A8_MLS_REPACK_CACHE[key] = repacked
+    _W4A8_MLS_REPACK_CACHE[key] = (
+        (weakref.ref(l1_w), weakref.ref(l1_sf), weakref.ref(l2_w), weakref.ref(l2_sf)),
+        repacked,
+    )
     _W4A8_MLS_REPACK_KEYS.append(key)
     while len(_W4A8_MLS_REPACK_KEYS) > 4:
         _W4A8_MLS_REPACK_CACHE.pop(_W4A8_MLS_REPACK_KEYS.pop(0), None)

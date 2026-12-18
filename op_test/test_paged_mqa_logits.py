@@ -979,11 +979,9 @@ def test_dense_variable_work():
         graph.replay()
         assert (got[:, 0] == 2*expected).all()
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--no-benchmark", dest="benchmark", action="store_false")
+def run_tests(benchmark=True):
+    """Run all paged MQA checks against the current public API."""
     torch.backends.cuda.matmul.allow_tf32 = False
-    benchmark = parser.parse_args().benchmark
     for test in (test_dense_boundaries, test_dense_variable_work, test_dense_graph):
         test()
     for test in (test_fp4, test_dense, test_prefill, test_group_sparse_mask, test_sparse):
@@ -991,3 +989,9 @@ if __name__ == "__main__":
     for test in (test_sparse_graph, test_sparse_indices, test_fp4_extreme_scales, test_fp4_graph):
         test()
     print("\nAll paged_mqa_logits tests passed.", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--no-benchmark", dest="benchmark", action="store_false")
+    run_tests(parser.parse_args().benchmark)

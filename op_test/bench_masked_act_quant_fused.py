@@ -6,6 +6,7 @@ Example:
 """
 import argparse
 import csv
+import hashlib
 import json
 import statistics
 from pathlib import Path
@@ -42,6 +43,9 @@ def main():
     parser.add_argument('--n', type=int, default=4096, help='GEMM N; SwiGLU output N/2')
     parser.add_argument('--k', type=int, default=6144)
     parser.add_argument('--ms', type=int, nargs='+', default=[1, 8, 32, 128])
+    parser.add_argument('--kinds', nargs='+', choices=['fp8', 'int8', 'w4a8'],
+                        default=['fp8', 'int8', 'w4a8'])
+    parser.add_argument('--modes', type=int, nargs='+', choices=[1001, 1002], default=[1001, 1002])
     parser.add_argument('--iterations', type=int, default=50)
     parser.add_argument('--repeats', type=int, default=9)
     parser.add_argument('--output', type=Path, required=True)
@@ -53,10 +57,17 @@ def main():
     metadata = dict(torch=torch.__version__, gpu=str(props), extension=getattr(op, '__file__', None),
                     method='GPU graph replay, preallocated workspace/output, median GPU event latency',
                     activation='swiglu', **{k: str(v) if isinstance(v, Path) else v for k,v in vars(args).items()})
+    root = Path(__file__).resolve().parents[1]
+    sources = [root / 'deepgemm/m_group_gemm_nt_masked.py', root / 'csrc/include/masked_act_quant.cuh']
+    sources += [root / f'csrc/arch/gfx936_gfx938_shared/m_grouped_{kind}_gemm_nt_masked_fused/act_fused/bm128_bn256_bk128.inc.cuh'
+                for kind in ('int8', 'w4a8')]
+    if getattr(op, '__file__', None):
+        sources.append(Path(op.__file__))
+    metadata['sha256'] = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
     (args.output/'metadata.json').write_text(json.dumps(metadata, indent=2)+'\n')
     print(json.dumps(metadata, indent=2), flush=True)
     rows = []
-    for kind in ('fp8', 'int8', 'w4a8'):
+    for kind in args.kinds:
         e, n, k = args.experts, args.n, args.k
         qdtype = torch.int8 if kind == 'int8' else torch.float8_e4m3fn
         if kind == 'fp8':
@@ -82,10 +93,10 @@ def main():
             workspace = torch.empty(e,m,n//2,device='cuda',dtype=torch.bfloat16)
             baseline = torch.empty_like(workspace)
             output = torch.empty(e,m,n//2,device='cuda',dtype=qdtype)
-            scales = torch.empty(e,m,n//256,device='cuda')
+            scales = torch.empty(e,m,1,device='cuda')
             old = getattr(op,f'm_grouped_{kind}_gemm_nt_masked_act_fused')
             new = getattr(api,f'm_grouped_{kind}_gemm_nt_masked_act_quant_fused')
-            for mode in ((1001,1002) if kind == 'fp8' else (1002,)):
+            for mode in args.modes:
                 def launch_old():
                     return old(a,packed,sa,sb,mask,baseline,False,None,mode,4,1.,7.)
                 def launch_new():
@@ -94,7 +105,7 @@ def main():
                 launch_old()
                 launch_new()
                 torch.testing.assert_close(workspace,baseline,rtol=0,atol=0)
-                grouped = baseline.float().reshape(e,m,n//256,128)
+                grouped = baseline.float().reshape(e,m,1,n//2)
                 qmax = 127 if kind == 'int8' else 448
                 expected_scale = grouped.abs().amax(-1).clamp_min(1e-4)/qmax
                 expected = (grouped/expected_scale.unsqueeze(-1)).clamp(-qmax,qmax)
@@ -102,8 +113,11 @@ def main():
                     expected = expected.round()
                 torch.testing.assert_close(scales,expected_scale,rtol=1e-6,atol=0)
                 torch.testing.assert_close(output.float(),expected.to(qdtype).float().reshape_as(output),rtol=0,atol=0)
+                reference_baseline = baseline
+                baseline = workspace  # Match the BF16 addresses for timed paths.
                 old_us, old_min, old_max = measure(launch_old,args.iterations,args.repeats)
                 new_us, new_min, new_max = measure(launch_new,args.iterations,args.repeats)
+                baseline = reference_baseline
                 row = dict(kind=kind,E=e,M=m,N=n,K=k,output_N=n//2,mode=mode,activation='swiglu',
                            act_fused_us=old_us,act_quant_us=new_us,extra_us=new_us-old_us,
                            extra_pct=(new_us/old_us-1)*100,act_fused_min_us=old_min,act_fused_max_us=old_max,
