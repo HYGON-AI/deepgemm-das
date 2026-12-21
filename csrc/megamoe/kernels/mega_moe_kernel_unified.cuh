@@ -1061,11 +1061,11 @@ void mega_moe_fp8_kernel_unified(
     constexpr uint32_t kALdsBytes = (kL1PairA128 || kL2PairA128)
         ? kAPairBytes : kAStagesHT * BLOCK_M * BLOCK_K;
     // The wave masks, 6-by-7 tile traversal and the reclaimed scale storage
-    // below are specializations of this exact 8-rank non-ring FP8 layout.
+    // below are specializations of this 8-rank FP8 layout with either L1 staging policy.
     constexpr bool kS64HT = kNumSMs == 64 && kNumDispatchSMs == 4 &&
         kNumTotalWarps == 12 && kNumRanks == 8 &&
         (kNumTopk == 3 || kNumTopk == 6) && kHidden == 5120 && kIntermediateHidden == 2304 &&
-        !kLLGemm && !kUseRingBuffer && !kIsInt8 && kStaticFastMath &&
+        !kLLGemm && !kIsInt8 && kStaticFastMath &&
         kFullRowScale && kL1ShortRows && kUseL2W12X &&
         kL1PairA128 && kL2PairA128 && BLOCK_M == 128 && BLOCK_N == 768;
     __shared__ __align__(16) char a_lds_ht[kLLGemm ? 16 : kALdsBytes];
@@ -1273,7 +1273,6 @@ void mega_moe_fp8_kernel_unified(
 
     // =====================================================================
     // Use the unused tail of l2_sf, separately from the [scale,pad,address] rows.
-    // In non-ring mode a published input remains immutable for the entire operation.
     constexpr bool kReusePull = kS64HT;
     const auto pull_cache = [&]() -> uint32_t* {
         return slices.l2_sf_buffer.get_data_buffer<uint32_t>(0) +
@@ -1451,6 +1450,7 @@ void mega_moe_fp8_kernel_unified(
     // =====================================================================
     // DISPATCH PULL (+ HT Cooperative All-SM Warmup Pull)
     // =====================================================================
+    uint32_t first_stable_l1_block = 0;
     if (is_dispatch_block || !kLLGemm) {
         if (is_dispatch_block) {
             DG_PROF_TS(4);  // dsp: t_pull_start
@@ -1466,6 +1466,15 @@ void mega_moe_fp8_kernel_unified(
         // a shorter warmup lets the compute CTAs enter L1 while the dispatch
         // CTAs continue pulling the remaining chunks.
         scheduler.fetch_expert_recv_count();
+
+        if constexpr (kS64HT && kUseRingBuffer) {
+            // A pull-cache reader can outlive the GEMMs that release a slot.
+            // Block b is its last writer iff b + slots >= blocks. Include the
+            // padding at each expert boundary when computing this cutoff.
+            const uint32_t blocks = scheduler.get_pool_block_offset(epr);
+            const uint32_t slots = workspace.num_l1_pool_tokens / BLOCK_M;
+            first_stable_l1_block = blocks > slots ? blocks - slots : 0u;
+        }
 
         constexpr uint32_t kPullChunk = 8;
         constexpr uint32_t kWarmupChunks = kLLGemm ? 0u : (kS64HT ? kNumSMs : 128u);
@@ -1739,9 +1748,10 @@ void mega_moe_fp8_kernel_unified(
 
                 // An in-flight or absent row falls back to the original remote address.
                 const uint32_t key = my_meta_r * num_max_tokens_per_rank + my_meta_t;
+                const bool stable_row = pool_block_idx >= first_stable_l1_block;
                 uint32_t hit = 0;
                 if constexpr (kReusePull) {
-                    if (lane < chunk_len && my_meta_r != rank_idx) {
+                    if (stable_row && lane < chunk_len && my_meta_r != rank_idx) {
                         hit = __hip_atomic_load(pull_cache()+key, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
                     }
                 }
@@ -1840,7 +1850,7 @@ void mega_moe_fp8_kernel_unified(
                 asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
                 // All 64 lanes have retired their section of the same wave's 5 KiB store.
                 if constexpr (kReusePull) {
-                    if (lane < chunk_len && my_meta_r != rank_idx && !hit)
+                    if (stable_row && lane < chunk_len && my_meta_r != rank_idx && !hit)
                         __hip_atomic_store(pull_cache()+key, l1_tok_base+lane+1,
                                            __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                 }
@@ -2463,9 +2473,12 @@ void mega_moe_fp8_kernel_unified(
                                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                 }
                 if constexpr (kUseRingBuffer) {
-                    __hip_atomic_fetch_add(
-                        workspace.get_l1_empty_count_ptr(ring_block_idx), 1u,
-                        __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    // The final generation has no producer waiting for this slot.
+                    if (!kS64HT || pool_block_idx < first_stable_l1_block) {
+                        __hip_atomic_fetch_add(
+                            workspace.get_l1_empty_count_ptr(ring_block_idx), 1u,
+                            __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    }
                 }
             }
             if constexpr (kFullRowScale) {
