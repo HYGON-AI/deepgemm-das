@@ -40,8 +40,10 @@ constexpr int kProducerRows = kBlockM / kALoaderWaves;
 constexpr int kMSubtiles = kBlockM / 16;
 constexpr int kAStageBytes = kBlockM * kBlockK;
 constexpr int kASlabBytes = kProducerRows * kBlockK;
-constexpr int kScaleOffset = 2 * kAStageBytes;
-constexpr int kSharedBytes = kScaleOffset + (kBlockM+kBlockN)*sizeof(float);
+// After the K loop, A staging is dead. Scales reuse that storage until
+// every consumer has cached them, then SwiGLU's up tile reuses all of it.
+constexpr int kScaleOffset = 0;
+constexpr int kSharedBytes = 2 * kAStageBytes;
 static_assert(kBlockM == 128);
 
 static_assert(kALoaderWaves <= kConsumerWaves);
@@ -410,6 +412,16 @@ __device__ __forceinline__ void consumer_body(
         weight_scales[column] = scales[kBlockM + local_col + column];
     }
     if constexpr (Activation::kGated) {
+    float row_scales[kMSubtiles]{};
+    #pragma unroll
+    for (int subtile = 0; subtile < kMSubtiles; ++subtile) {
+        const int local_row = subtile * 16 + row_in_tile;
+        if (local_row < valid_rows) row_scales[subtile] = scales[local_row];
+    }
+    // Both row and weight scales must be consumed by every wave before
+    // up_tiles overwrites their LDS addresses (including partial-M tiles).
+    wait_lds();
+    block_barrier();
     constexpr int half_tile = kBlockN / 2;
     const int half_col = local_col % half_tile;
     auto* up_tiles = reinterpret_cast<uint16_t*>(shared);
@@ -418,7 +430,7 @@ __device__ __forceinline__ void consumer_body(
     for (int subtile = 0; subtile < kMSubtiles; ++subtile) {
         const int local_row = subtile * 16 + row_in_tile;
         if (local_row < valid_rows) {
-            const float row_scale = scales[local_row];
+            const float row_scale = row_scales[subtile];
             bf16x8 result;
             #pragma unroll
             for (int column = 0; column < 4; ++column) {

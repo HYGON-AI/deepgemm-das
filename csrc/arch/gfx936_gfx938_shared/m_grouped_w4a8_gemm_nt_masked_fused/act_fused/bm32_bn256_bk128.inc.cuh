@@ -539,8 +539,8 @@ void launch(torch::Tensor inputs, torch::Tensor packed_b,
                     "signal must have at least E * ceil(M/64) elements");
         signal_ptr = signal.data_ptr<int32_t>();
     }
-    int blocks_per_cu = 4;
-    const char* env = std::getenv("HCU_STEP5_DEEPGEMM_G1_BLOCKS_PER_CU");
+    int blocks_per_cu = 3;
+    const char* env = std::getenv("W8A8_MASKED_BLOCKS_PER_CU");
     if (!env) env = std::getenv("W8A8_INT8_MASKED_BLOCKS_PER_CU");
     if (env) {
         const int parsed = std::atoi(env);

@@ -365,8 +365,11 @@ def write_performance(args, arch, num_cus, timings):
     with path.open("w", encoding="utf-8", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=rows[0].keys())
         writer.writeheader()
-        writer.writerows(rows)
-    print(f"Saved {len(rows)} performance cases to {path}", flush=True)
+        writer.writerows(
+            {key: f"{value:.2f}" if isinstance(value, float) else value
+             for key, value in row.items()} for row in rows
+        )
+    print(f"saved {path}", flush=True)
 
 
 def main():

@@ -359,6 +359,7 @@ __device__ __forceinline__ void pair32_writeback_bf16(
     }
 }
 
+template<bool LargeBuffers>
 __device__ __forceinline__ void producer_body(
     const DeepGemm_params& params,
     int prod_id,
@@ -375,9 +376,18 @@ __device__ __forceinline__ void producer_body(
     const int lda = params.a_stride;
     const int a_row_start = by * kBlockM + prod_id * kProdSlabM;
 
-    buffer_rsrc_t a_rsrc = make_buffer_rsrc(
-        reinterpret_cast<int8_t*>(params.a_ptr), lda,
-        (uint32_t)(params.m * lda));
+    buffer_rsrc_t a_rsrc;
+    if constexpr (LargeBuffers) {
+        // Describe only this producer slab; the full A allocation can exceed 4 GiB.
+        const int slab_rows = min(kProdSlabM, params.m - a_row_start);
+        a_rsrc = make_buffer_rsrc(
+            reinterpret_cast<int8_t*>(params.a_ptr)
+                + static_cast<int64_t>(a_row_start) * lda, lda,
+            static_cast<uint32_t>(static_cast<int64_t>(slab_rows) * lda));
+    } else {
+        a_rsrc = make_buffer_rsrc(reinterpret_cast<int8_t*>(params.a_ptr), lda,
+                                  (uint32_t)(params.m * lda));
+    }
 
     const int n_stages = ceil_div(K, kStageK);
     const int row_group = lane_id >> 3;
@@ -385,7 +395,9 @@ __device__ __forceinline__ void producer_body(
 
     const uint32_t stride_8rows = (uint32_t)(8 * lda);
 
-    const uint32_t v_off = (uint32_t)((a_row_start + row_group) * lda + k_in_panel);
+    const uint32_t v_off = LargeBuffers
+        ? (uint32_t)(row_group * lda + k_in_panel)
+        : (uint32_t)((a_row_start + row_group) * lda + k_in_panel);
 
     uint32_t s_stride[8];
     #pragma unroll
@@ -507,7 +519,7 @@ __device__ __forceinline__ void producer_body(
     flash::wait_all_warp_arrived();
 }
 
-template<typename Element_O>
+template<typename Element_O, bool LargeBuffers>
 __device__ __forceinline__ void consumer_body(
     const DeepGemm_params& params,
     int consumer_id,
@@ -592,13 +604,16 @@ __device__ __forceinline__ void consumer_body(
 
     // Construct once; preserve the original pair32 buffer resource flags.
     buffer_rsrc_t b_resource;
-    *reinterpret_cast<uint64_t*>(&b_resource) = reinterpret_cast<uint64_t>(params.b_ptr);
+    *reinterpret_cast<uint64_t*>(&b_resource) = reinterpret_cast<uint64_t>(
+        reinterpret_cast<const int8_t*>(params.b_ptr)
+            + (LargeBuffers ? static_cast<int64_t>(expert_id) * params.n * params.k : 0));
     b_resource[1] += 0x40800000;
     b_resource[2] = 0x80000000;
     b_resource[3] = 0x00020000;
     const uint32_t b_lane_offset = pair32_lane_id_after_vgpr_resize() * 16;
     const int b_band = bx * (kBlockN / 32) + consumer_id;
-    const uint32_t b_expert_base = expert_id * (params.k / 64) * b_n32_tiles * 2048;
+    const uint32_t b_expert_base = LargeBuffers ? 0
+        : expert_id * (params.k / 64) * b_n32_tiles * 2048;
     auto buffer_load_b = [&]<int BUF>(int stage_id) {
         #pragma unroll
         for (int half=0; half<2; ++half) {
@@ -731,7 +746,7 @@ __device__ __forceinline__ void consumer_body(
         acc_o, b_regs, params.alpha);
 }
 
-template<typename Element_O>
+template<typename Element_O, bool LargeBuffers>
 __device__ __forceinline__ void compute_int8_pair32_wasp(
     const DeepGemm_params& params, int by, int bx) {
     using Element = GemmTraitsPC::Element;
@@ -740,15 +755,15 @@ __device__ __forceinline__ void compute_int8_pair32_wasp(
 
     extern __shared__ Element smem[];
     if (warp_id < GemmTraitsPC::kNProducerWaves) {
-        producer_body(params, warp_id, smem, by, bx, lane_id);
+        producer_body<LargeBuffers>(params, warp_id, smem, by, bx, lane_id);
     } else {
-        consumer_body<Element_O>(
+        consumer_body<Element_O, LargeBuffers>(
             params, warp_id - GemmTraitsPC::kNProducerWaves,
             smem, by, bx, lane_id);
     }
 }
 
-template<typename Element_O>
+template<typename Element_O, bool LargeBuffers>
 __global__ __launch_bounds__(GemmTraitsPC::kNThreads, 1)
 void int8_pair32_wasp_persistent_kernel(DeepGemm_params params, int64_t num_tasks) {
     const int wave_id = __builtin_hcu_readfirstlane(threadIdx.x / 64);
@@ -764,7 +779,7 @@ void int8_pair32_wasp_persistent_kernel(DeepGemm_params params, int64_t num_task
         const int by = static_cast<int>(task / n_tiles);
         const int bx = static_cast<int>(task % n_tiles);
         if (params.m_indices[by * GemmTraitsPC::kBlockM] >= 0) {
-            compute_int8_pair32_wasp<Element_O>(params, by, bx);
+            compute_int8_pair32_wasp<Element_O, LargeBuffers>(params, by, bx);
         }
         // Finish every producer/consumer wave before reusing LDS.
         flash::wait_all_warp_arrived();
@@ -882,9 +897,17 @@ torch::Tensor run(
                         * (M / GemmTraitsPC::kBlockM);
     const unsigned int blocks = static_cast<unsigned int>(
         std::min<int64_t>(tasks, properties.multiProcessorCount));
-    hipLaunchKernelGGL((int8_pair32_wasp_persistent_kernel<bhalf_t>),
-                       dim3(blocks), block, GemmTraitsPC::kSmemSize, stream,
-                       params, tasks);
+    // Keep the small-buffer specialization free of extra address registers.
+    // Large buffers use rebased descriptors without a branch in the K loop.
+    if (input.numel() >= 0x80000000LL || packed_weight.numel() >= 0x80000000LL) {
+        hipLaunchKernelGGL((int8_pair32_wasp_persistent_kernel<bhalf_t, true>),
+                           dim3(blocks), block, GemmTraitsPC::kSmemSize, stream,
+                           params, tasks);
+    } else {
+        hipLaunchKernelGGL((int8_pair32_wasp_persistent_kernel<bhalf_t, false>),
+                           dim3(blocks), block, GemmTraitsPC::kSmemSize, stream,
+                           params, tasks);
+    }
     return output;
 }
 

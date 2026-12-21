@@ -369,7 +369,8 @@ def m_grouped_int8_gemm_nt_masked_act_fused(
 
     Gated activations take W=[E,2D,K] packed with pack_i8_weight_pair32
     and write d=[E,M,D]. Non-gated activations write all GEMM columns.
-    BM32 MODE=1002 only. Returns (64, 2 * ceil(gemm_n / 256)).
+    MODE=1001: BM128, returns (128, ceil(gemm_n / 256)).
+    MODE=1002 (default): BM32, returns (64, 2 * ceil(gemm_n / 256)).
     """
     import math
 
@@ -394,8 +395,8 @@ def m_grouped_int8_gemm_nt_masked_act_fused(
     matrix_a, a_scale = a
     matrix_b, b_scale = b
     mode = int(config['MODE']) if config is not None and 'MODE' in config else 1002
-    if mode != 1002:
-        raise ValueError("INT8 fused masked GEMM currently supports BM32 MODE=1002 only")
+    if mode not in (1001, 1002):
+        raise ValueError("INT8 fused masked GEMM supports MODE=1001 (BM128) or MODE=1002 (BM32)")
     return op.m_grouped_int8_gemm_nt_masked_act_fused(
         matrix_a, matrix_b, a_scale, b_scale, masked_m, d,
         enable_overlap, signal, mode, types[activation], alpha, limit)
@@ -420,7 +421,8 @@ def m_grouped_w4a8_gemm_nt_masked_act_fused(
     Gated activations take W=[E,2D,K] packed with pack_w4a8_moe_hipc_weight
     and write d=[E,M,D]. Non-gated activations write all GEMM columns.
     b_scale must be divided by 16, matching the W4A8 HIPC interface.
-    BM32 MODE=1002 only. Returns (64, 2 * ceil(gemm_n / 256)).
+    MODE=1001: BM128, returns (128, ceil(gemm_n / 256)).
+    MODE=1002 (default): BM32, returns (64, 2 * ceil(gemm_n / 256)).
     """
     import math
 
@@ -445,8 +447,8 @@ def m_grouped_w4a8_gemm_nt_masked_act_fused(
     matrix_a, a_scale = a
     matrix_b, b_scale = b
     mode = int(config['MODE']) if config is not None and 'MODE' in config else 1002
-    if mode != 1002:
-        raise ValueError("W4A8 fused masked GEMM currently supports BM32 MODE=1002 only")
+    if mode not in (1001, 1002):
+        raise ValueError("W4A8 fused masked GEMM supports MODE=1001 (BM128) or MODE=1002 (BM32)")
     return op.m_grouped_w4a8_gemm_nt_masked_act_fused(
         matrix_a, matrix_b, a_scale, b_scale, masked_m, d,
         enable_overlap, signal, mode, types[activation], alpha, limit)
@@ -617,9 +619,11 @@ def m_grouped_fp8_gemm_nt_masked_act_quant_fused(
     activation: str = "none",
     activation_params: Optional[Dict[str, float]] = None,
 ) -> tuple[int, int]:
-    """Two kernels: GEMM + activation to BF16, then masked group-128 quant.
+    """Two kernels: GEMM + activation to BF16, then masked per-token quant.
 
-    d=(quantized_output, output_scale), shapes [E,M,N] and [E,M,ceil(N/128)].
+    d=(quantized_output, output_scale), shapes [E,M,N] and [E,M,1].
+    Both kernels launch sequentially on the current stream.
+    Each scale is max(row absmax, 1e-4) / qmax.
     Output is FP8 E4M3FN; scale is FP32 and dequantization is q * scale.
     Optional workspace is contiguous BF16 [E,M,N]; otherwise allocated here.
     Masked rows are untouched. Overlap signaling is not supported yet.
@@ -678,9 +682,11 @@ def m_grouped_int8_gemm_nt_masked_act_quant_fused(
     activation: str = "none",
     activation_params: Optional[Dict[str, float]] = None,
 ) -> tuple[int, int]:
-    """Two kernels: GEMM + activation to BF16, then masked group-128 quant.
+    """Two kernels: GEMM + activation to BF16, then masked per-token quant.
 
-    d=(quantized_output, output_scale), shapes [E,M,N] and [E,M,ceil(N/128)].
+    d=(quantized_output, output_scale), shapes [E,M,N] and [E,M,1].
+    Both kernels launch sequentially on the current stream.
+    Each scale is max(row absmax, 1e-4) / qmax.
     Output is INT8; scale is FP32 and dequantization is q * scale.
     Optional workspace is contiguous BF16 [E,M,N]; otherwise allocated here.
     Masked rows are untouched. Overlap signaling is not supported yet.
@@ -716,8 +722,8 @@ def m_grouped_int8_gemm_nt_masked_act_quant_fused(
     matrix_a, a_scale = a
     matrix_b, b_scale = b
     mode = int(config['MODE']) if config is not None and 'MODE' in config else 1002
-    if mode != 1002:
-        raise ValueError("INT8 fused masked GEMM currently supports BM32 MODE=1002 only")
+    if mode not in (1001, 1002):
+        raise ValueError("INT8 fused masked GEMM supports MODE=1001 (BM128) or MODE=1002 (BM32)")
     return op.m_grouped_int8_gemm_nt_masked_act_quant_fused(
         matrix_a, matrix_b, a_scale, b_scale, masked_m, workspace,
         output, output_scale, mode, types[activation], alpha, limit)
@@ -737,9 +743,11 @@ def m_grouped_w4a8_gemm_nt_masked_act_quant_fused(
     activation: str = "none",
     activation_params: Optional[Dict[str, float]] = None,
 ) -> tuple[int, int]:
-    """Two kernels: GEMM + activation to BF16, then masked group-128 quant.
+    """Two kernels: GEMM + activation to BF16, then masked per-token quant.
 
-    d=(quantized_output, output_scale), shapes [E,M,N] and [E,M,ceil(N/128)].
+    d=(quantized_output, output_scale), shapes [E,M,N] and [E,M,1].
+    Both kernels launch sequentially on the current stream.
+    Each scale is max(row absmax, 1e-4) / qmax.
     Output is FP8 E4M3FN; scale is FP32 and dequantization is q * scale.
     Optional workspace is contiguous BF16 [E,M,N]; otherwise allocated here.
     Masked rows are untouched. Overlap signaling is not supported yet.
@@ -775,8 +783,8 @@ def m_grouped_w4a8_gemm_nt_masked_act_quant_fused(
     matrix_a, a_scale = a
     matrix_b, b_scale = b
     mode = int(config['MODE']) if config is not None and 'MODE' in config else 1002
-    if mode != 1002:
-        raise ValueError("W4A8 fused masked GEMM currently supports BM32 MODE=1002 only")
+    if mode not in (1001, 1002):
+        raise ValueError("W4A8 fused masked GEMM supports MODE=1001 (BM128) or MODE=1002 (BM32)")
     return op.m_grouped_w4a8_gemm_nt_masked_act_quant_fused(
         matrix_a, matrix_b, a_scale, b_scale, masked_m, workspace,
         output, output_scale, mode, types[activation], alpha, limit)

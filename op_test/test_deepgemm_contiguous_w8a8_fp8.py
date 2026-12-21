@@ -1,6 +1,7 @@
 import random
 from pathlib import Path
 
+import pytest
 import pandas as pd
 import torch
 import triton
@@ -184,5 +185,76 @@ def test_m_grouped_prefill_down_fp8_contiguous(warmup_iters=10, acc_check=True) 
         raise AssertionError("FP8 contiguous has failed cases")
 
 
+@pytest.mark.parametrize("boundary", ["a_4gib", "b_4gib"])
+@pytest.mark.parametrize("mode", [1000, 1002, 1003])
+def test_pair32_addressing_fp8(boundary, mode):
+    """Regress aggregate A >4 GiB and B >2/4 GiB without a huge CPU GEMM.
+
+    Each expert's packed weight is constant, so packing permutations preserve
+    its contents. Expert-specific values also detect wrapped expert addresses.
+    Run alone with: python -m pytest <this_file> -k pair32_addressing -v -s
+    Requires approximately 10 GiB of free GPU memory per case.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("pair32 addressing requires a GPU")
+    arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
+    if arch not in ("gfx938",):
+        pytest.skip(f"pair32 fp8 addressing regression is unsupported on {arch}")
+    # The generic FP8 API defaults to v2 on gfx938; explicitly test v1.
+    from deepgemm import m_grouped_fp8_gemm_nt_contiguous_wasp_pair32
+
+    n, k = 1536, 6144  # N supports both BN256 and BN384.
+    experts, capacity, valid_rows = (144, 4864, 4779) if boundary == "a_4gib" else (512, 256, 86)
+    required = experts * (capacity * k + n * k + capacity * n * 2)
+    torch.cuda.empty_cache()
+    free, _ = torch.cuda.mem_get_info()
+    if free < required + (2 << 30):
+        pytest.skip(f"needs {required / (1 << 30) + 2:.1f} GiB free GPU memory")
+    a = torch.ones((experts, capacity, k), device="cuda", dtype=torch.float8_e4m3fn)
+    packed_b = torch.empty((experts, k // 64, n // 32, 2, 4, 16, 16),
+                           device="cuda", dtype=torch.float8_e4m3fn)
+    values = (torch.arange(experts, device="cuda") % 7 + 1).float()
+    packed_b.view(experts, -1).copy_(values[:, None])
+    sa = torch.ones((experts, capacity), device="cuda")
+    sb = torch.ones((experts, n), device="cuda")
+    ids = torch.arange(experts, device="cuda", dtype=torch.int32)[:, None].expand(experts, capacity).clone()
+    ids[:, valid_rows:] = -1
+
+    def check(start, stop, label):
+        local_ids = torch.where(ids[start:stop] >= 0, ids[start:stop] - start, -1)
+        output = torch.full((stop - start, capacity, n), float("nan"),
+                            device="cuda", dtype=torch.bfloat16)
+        m_grouped_fp8_gemm_nt_contiguous_wasp_pair32(
+            (a[start:stop].flatten(0, 1), sa[start:stop].flatten()),
+            (packed_b[start:stop], sb[start:stop]), output.flatten(0, 1),
+            local_ids.flatten(), config={"MODE": mode})
+        # A samples straddle producer slabs and include the final valid row;
+        # B checks all valid rows. Both check every expert and every column.
+        actual = (output[:, [0, 1376, 1408, 1440, 2000, 4778], :]
+                  if boundary == "a_4gib" else output[:, :valid_rows, :])
+        expected = (values[start:stop] * k).bfloat16()[:, None, None]
+        bad = int((actual != expected).sum().item())
+        print(f"{arch} fp8 MODE={mode} {boundary} {label} "
+              f"A_bytes={(stop-start)*capacity*k} B_bytes={(stop-start)*n*k} "
+              f"bad={bad}/{actual.numel()}", flush=True)
+        assert bad == 0, f"{boundary} {label} MODE={mode}: {bad} incorrect elements"
+
+    if boundary == "a_4gib":
+        assert 143 * capacity * k < (1 << 32) < experts * capacity * k
+        check(0, 143, "below_4GiB")
+        check(136, 144, "rebased_slice")
+        check(0, 144, "above_4GiB")
+    else:
+        assert 227 * n * k < (1 << 31) < 256 * n * k < (1 << 32) < experts * n * k
+        check(0, 227, "below_2GiB")
+        check(224, 240, "rebased_slice_2GiB")
+        check(448, 464, "rebased_slice_4GiB")
+        check(0, 256, "above_2GiB")
+        check(0, 512, "above_4GiB")
+
+
 if __name__ == "__main__":
+    import sys
+    if "--addressing-only" in sys.argv:
+        raise SystemExit(pytest.main([__file__, "-k", "pair32_addressing", "-v", "-s"]))
     test_m_grouped_prefill_down_fp8_contiguous(acc_check=True)

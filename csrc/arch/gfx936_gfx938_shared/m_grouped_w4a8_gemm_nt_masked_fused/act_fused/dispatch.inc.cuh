@@ -1,6 +1,7 @@
 #include <torch/extension.h>
 #include <tuple>
 #include "bm32_bn256_bk128.inc.cuh"
+#include "bm128_bn256_bk128.inc.cuh"
 namespace gfx936_gfx938_shared::m_grouped_w4a8_gemm_nt_masked_act_fused {
 template <typename Activation>
 std::tuple<int64_t,int64_t> dispatch_activation(torch::Tensor input,torch::Tensor b,torch::Tensor as,torch::Tensor bs,torch::Tensor mask,torch::Tensor output,bool overlap,const c10::optional<torch::Tensor>& signal,int64_t mode,w4actop::Params params) {
@@ -8,6 +9,10 @@ std::tuple<int64_t,int64_t> dispatch_activation(torch::Tensor input,torch::Tenso
     const int64_t gemm_n=output.size(-1)*(Activation::kGated ? 2 : 1);
     const int64_t n_tiles=gemm_n/256+(gemm_n%256!=0);
     auto sig=signal.has_value()?*signal:torch::Tensor();
+    if(mode==1001) {
+        w4a8_act_fused_bm128::launch<Activation>(input,b,as,bs,mask,overlap,sig,output,params);
+        return {128,n_tiles};
+    }
     if(mode==1002) {
         w4a8_act_fused_bm32::launch<Activation>(input,b,as,bs,mask,overlap,sig,output,params);
         return {64,2*n_tiles};
