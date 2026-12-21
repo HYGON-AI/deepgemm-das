@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <torch/python.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -665,6 +666,37 @@ get_symm_buffer_size_for_mega_moe(
 // (a flat 3D view of the same storage is also accepted).
 // ============================================================================
 #if !defined(DG_MEGA_SKIP_LL) || !defined(DG_MEGA_SKIP_HT)
+#if !defined(DG_MEGA_SKIP_DECODE)
+// Select the activation on the host so the fused G1 loop stays branch-free.
+// Both token-count paths and both FP8 layouts must use the same clamp order.
+template <uint32_t TopK, uint32_t H, uint32_t IH, uint32_t EPR, uint32_t NR,
+          uint32_t Blocks, uint32_t BM, DecodeG1Schedule Schedule,
+          bool Packed, bool Fused, bool Int8>
+static auto select_pair32_decode(bool compact, int num_tokens, bool clamp_after_silu) {
+    auto select = [&](auto post_silu, auto palette) {
+        constexpr bool ClampAfterSiLU = decltype(post_silu)::value;
+        constexpr bool Compact = decltype(palette)::value;
+        if constexpr (BM == 16 && !Int8) {
+            if (num_tokens <= 32)
+                return tail32::mega_moe_fp8_kernel_decode_tail32<
+                    TopK, H, IH, EPR, NR, Blocks, BM, Schedule, Packed, Fused,
+                    false, Compact, false, 0, false, 0, false, ClampAfterSiLU>;
+        }
+        return mega_moe_fp8_kernel_decode_phased<
+            TopK, H, IH, EPR, NR, Blocks, BM, Schedule, Packed, Fused, Int8, Compact, ClampAfterSiLU>;
+    };
+    if constexpr (TopK == 8 && H == 4096 && IH == 1536 && !Int8) {
+        if (clamp_after_silu)
+            return compact ? select(std::true_type{}, std::true_type{})
+                           : select(std::true_type{}, std::false_type{});
+    }
+    if constexpr (!Int8) {
+        if (compact) return select(std::false_type{}, std::true_type{});
+    }
+    return select(std::false_type{}, std::false_type{});
+}
+#endif
+
 static void fp8_mega_moe_launch(
     const torch::Tensor& y,
     const torch::Tensor& l1_weights,
@@ -683,7 +715,8 @@ static void fp8_mega_moe_launch(
     bool fast_math,
     bool is_int8 = false,
     int64_t tokens_all_ranks = -1,
-    bool decode_buffer = false) {
+    bool decode_buffer = false,
+    bool clamp_after_silu = false) {
     init_dbug_level_from_env();
     TORCH_CHECK(y.is_cuda() && l1_weights.is_cuda() && l2_weights.is_cuda(),
                 "Tensors must be CUDA");
@@ -1090,6 +1123,9 @@ static void fp8_mega_moe_launch(
         // The phased pool addressing assumes a full (non-ring) L1 staging area.
         use_decode_phased = false;
     }
+    TORCH_CHECK(!clamp_after_silu || (use_decode_phased && !is_int8 &&
+                num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536),
+                "clamp_after_silu requires W8A8 FP8 pair32 decode with (topk, hidden, ih) = (8, 4096, 1536)");
     if (use_decode_phased) {
         // Decode wins over the HT/LL family heuristic: the pair32 weights were
         // packed for this kernel and cannot feed the HT path, so the env switch
@@ -1926,25 +1962,9 @@ static void fp8_mega_moe_launch(
                           "decode grid must be a multiple of its CTAs/CU"); \
             const size_t decode_smem = smem_bytes_decode; \
             uint32_t launch_blocks = decode_blocks; \
-            auto decode_kernel = mega_moe_fp8_kernel_decode_phased< \
-                TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, INT8_>; \
-            const bool palette_tail = palette_l1 && ((BM_) == 16) && num_tokens <= 32; \
-            if constexpr (!(INT8_)) { \
-                if (palette_l1 && !palette_tail) { \
-                    decode_kernel = mega_moe_fp8_kernel_decode_phased< \
-                        TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, INT8_, true>; \
-                } \
-            } \
-            if constexpr ((BM_) == 16 && !(INT8_)) { \
-                if (num_tokens <= 32) { \
-                    decode_kernel = tail32::mega_moe_fp8_kernel_decode_tail32< \
-                        TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, INT8_>; \
-                    if (palette_l1) { \
-                        decode_kernel = tail32::mega_moe_fp8_kernel_decode_tail32< \
-                            TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, INT8_, true>; \
-                    } \
-                } \
-            } \
+            auto decode_kernel = select_pair32_decode< \
+                TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, INT8_>( \
+                    palette_l1, num_tokens, clamp_after_silu); \
             if constexpr ((H_) == 5120 && (IH_) == 2304 && !(INT8_)) { \
                 if (interleaved) { \
                     constexpr bool eplb = decode_pair32::direct_topology(TOPK_, EPR_, NR_); \
@@ -2406,6 +2426,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("is_int8") = false,
           pybind11::arg("tokens_all_ranks") = -1,
           pybind11::arg("decode_buffer") = false,
+          pybind11::arg("clamp_after_silu") = false,
           pybind11::call_guard<pybind11::gil_scoped_release>());
 #endif
 

@@ -328,7 +328,7 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           uint32_t kBlockM,
           DecodeG1Schedule kSchedule = DecodeG1Schedule::Narrow,
           bool kPackScatterRows = true, bool kFuseCompletion = true,
-          bool kIsInt8 = false, bool Compact = false>
+          bool kIsInt8 = false, bool Compact = false, bool ClampAfterSiLU = false>
 __global__ __attribute__((aligned(4096)))
 __launch_bounds__((kBlockM == 48 ? 8u : 4u) * kWarpSize,
                               kBlockM == 48 ? kDecodeBM48CTAsPerCU : 3u)
@@ -538,7 +538,7 @@ void mega_moe_fp8_kernel_decode_phased(
         auto run_tile = [&](auto columns_tag, const PhaseGemmTile& tile, uint32_t column) {
             constexpr uint32_t columns = decltype(columns_tag)::value;
             decode_pair32::tile<2 * intermediate, hidden, columns, true, false, Waves,
-                                false, false, false, kSfStride, rows, kIsInt8, Compact>(
+                                false, false, ClampAfterSiLU, kSfStride, rows, kIsInt8, Compact>(
                     reinterpret_cast<const char*>(slices.l1_token_buffer.get_data_buffer(tile.pool_row)),
                     slices.l1_sf_buffer.get_data_buffer<float>(tile.pool_row),
                     l1_weights + static_cast<uint64_t>(tile.expert) * (2 * intermediate * hidden / 4 * (Compact ? 3 : 4)),
@@ -749,7 +749,7 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kPackScatterRows = true, bool kFuseCompletion = true,
           bool kIsInt8 = false, bool Compact = false, bool Interleaved = false,
           uint32_t StaticCapacity = 0, bool PrivateA = false,
-          uint32_t WorkspaceCUs = 0, bool WideGrid = false>
+          uint32_t WorkspaceCUs = 0, bool WideGrid = false, bool ClampAfterSiLU = false>
 __global__ __attribute__((aligned(4096)))
 __launch_bounds__((kBlockM == 48 || WideGrid ? 8u : 4u) * kWarpSize,
                   kBlockM == 48 ? kDecodeBM48CTAsPerCU : (WideGrid ? 1u : 3u))
@@ -1090,7 +1090,7 @@ void mega_moe_fp8_kernel_decode_tail32(
         auto run_tile = [&](auto columns_tag, const PhaseGemmTile& tile, uint32_t column) {
             constexpr uint32_t columns = decltype(columns_tag)::value;
             decode_pair32::tile<2 * intermediate, hidden, columns, true, false, Waves,
-                                false, false, false, kSfStride, rows, kIsInt8, Compact, Interleaved, PrivateA>(
+                                false, false, ClampAfterSiLU, kSfStride, rows, kIsInt8, Compact, Interleaved, PrivateA>(
                     reinterpret_cast<const char*>(slices.l1_token_buffer.get_data_buffer(tile.pool_row)),
                     slices.l1_sf_buffer.get_data_buffer<float>(tile.pool_row),
                     l1_weights + static_cast<uint64_t>(Interleaved ? 0u : tile.expert) * (2 * intermediate * hidden / 4 * (Compact ? 3 : 4)),

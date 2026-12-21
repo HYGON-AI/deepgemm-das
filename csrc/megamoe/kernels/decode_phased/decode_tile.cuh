@@ -298,7 +298,7 @@ __device__ __forceinline__ float swiglu_step5(
 extern "C" __device__ float decode_pair32_fast_div(float, float) __asm("llvm.amdgcn.fdiv.fast");
 extern "C" __device__ float decode_pair32_exp2(float) __asm("llvm.exp2.f32");
 
-// Step5 native bit-domain SwiGLU (opt-in A/B path only; see NativeStep5).
+// Step5 native bit-domain SwiGLU with a post-SiLU gate clamp.
 __device__ __forceinline__ uint16_t native_swiglustep(uint16_t gate, uint16_t up, float clamp) {
     const float g = from_bf16(gate);
     const float u = from_bf16(up);
@@ -308,11 +308,11 @@ __device__ __forceinline__ uint16_t native_swiglustep(uint16_t gate, uint16_t up
 }
 
 // Default: exactly the unified path's swiglu_nv semantics on bf16 operands.
-// NativeStep5 selects the Step5 bit-domain variant instead (AB only).
-template <bool NativeStep5>
+// ClampAfterSiLU preserves the post-SiLU clamp with either fast_math setting.
+template <bool ClampAfterSiLU>
 __device__ __forceinline__ uint16_t decode_swiglu_bits(
     uint16_t gate, uint16_t up, float clamp, bool fast_math) {
-    if constexpr (NativeStep5) {
+    if constexpr (ClampAfterSiLU) {
         if (fast_math) return native_swiglustep(gate, up, clamp);
         return bf16_bits(swiglu_step5(from_bf16(gate), from_bf16(up), clamp, false));
     } else {
@@ -328,7 +328,7 @@ __device__ __forceinline__ uint16_t decode_swiglu_bits(
 //   GateUp        : L1 (gate/up pairing) vs L2 (plain down projection)
 //   ScaleStride   : stride (in floats) between consecutive rows of a_scale
 template <int N, int K, int Columns, bool GateUp, bool PeerStore = false, int Waves = 16,
-          bool WaveLocalA = false, bool SplitK = false, bool NativeStep5 = false,
+          bool WaveLocalA = false, bool SplitK = false, bool ClampAfterSiLU = false,
           int ScaleStride = 1, int Rows = 16, bool IsInt8 = false, bool Compact = false,
           bool Interleaved = false, bool PrivateA = false>
 __device__ __forceinline__ void tile(
@@ -608,7 +608,7 @@ __device__ __forceinline__ void tile(
         Bf16x8 values;
         #pragma unroll
         for (int c = 0; c < 8; ++c)
-            values[c] = decode_swiglu_bits<NativeStep5>(gate[c], up[c], clamp, fast_math);
+            values[c] = decode_swiglu_bits<ClampAfterSiLU>(gate[c], up[c], clamp, fast_math);
         const int output_row = row + rh * 16;
         *reinterpret_cast<Bf16x8*>(activation + output_row * (N / 2) + column_base / 2 + col) = values;
     };

@@ -1638,6 +1638,7 @@ def fp8_mega_moe(
     num_topk: Optional[int] = None,
     tokens_all_ranks: int = -1,
     mode: str = "w8a8",
+    clamp_after_silu: bool = False,
 ):
     """Launch fused FP8/INT8 MegaMoE (unified LL/HT entry).
 
@@ -1670,8 +1671,10 @@ def fp8_mega_moe(
       l2_weights:      packed down projection and its scales, using the same argument convention.
       sym_buffer:      SymmBuffer (HIP IPC symmetric buffer); num_experts
                        and num_topk are taken from it unless overridden
-      activation_clamp: SwiGLU input clamp (default 10.0; inf = no clamp).
+      activation_clamp: SwiGLU limit (default 10.0; inf = no clamp).
                        Gate is upper-clamped; up is clamped symmetrically.
+      clamp_after_silu: Apply the gate limit after SiLU instead of before it.
+                        Supported for W8A8 FP8 pair32 decode (8, 4096, 1536).
       fast_math:       use fast math (expf, fast_rcp), including the
                        specialized SwiGLU path on compatible HT tiles
       is_int8:         if True, use W8A8-INT8 (int8 MMA + int8 quant);
@@ -1690,6 +1693,8 @@ def fp8_mega_moe(
                        rounding, input clamp and ``fast_math`` selection as
                        the W8A8 SwiGLU helper.
     """
+    if clamp_after_silu and mode != "w8a8":
+        raise ValueError("clamp_after_silu requires W8A8 FP8 pair32 decode")
     if mode == "w4a8":
         _w4a8_mega_moe(
             y, l1_weights, l2_weights, sym_buffer,
@@ -1770,6 +1775,7 @@ def fp8_mega_moe(
         is_int8,
         tokens_all_ranks,
         decode_buffer,
+        clamp_after_silu,
     )
 
 
