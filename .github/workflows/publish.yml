@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
   pull-requests: read
-  checks: read
+  actions: read
 
 concurrency:
   group: deepgemm-nightly-${{ github.ref }}
@@ -91,6 +91,7 @@ jobs:
         shell: bash
         env:
           PYPI_NIGHTLY_PASSWORD: ${{ secrets.PYPI_NIGHTLY_PASSWORD }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           : "${PYPI_NIGHTLY_PASSWORD:?missing PYPI_NIGHTLY_PASSWORD secret}"
