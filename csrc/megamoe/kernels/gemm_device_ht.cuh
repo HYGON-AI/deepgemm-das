@@ -881,7 +881,7 @@ __device__ void gemm_ht_tile_bm128_bk64(
 //   l2_sf:        [pool_tokens, sf_stride] group scale output base (row 0)
 //   m_idx:        pool-buffer row offset of this tile
 //   ih:           row stride of l2_token_out (intermediate_hidden)
-//   sf_stride:    floats per l2_sf row (ih / GROUP_SIZE)
+//   sf_stride:    floats per l2_sf row (ceil(ih / GROUP_SIZE))
 //   smem_amax:    scratch [NUM_WARPS * BLOCK_M] floats (caller-allocated)
 // ===========================================================================
 // For clamp c, abs(SwiGLU) is bounded by c * max(c, 0.279).
@@ -971,12 +971,13 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                       ? (kTotalFrags * 8 == BLOCK_N / 2 && kBaseFrags >= 1)
                       : (NUM_WARPS * kNFragments * 8 == BLOCK_N / 2),
                   "warps must exactly cover the SwiGLU output width");
-    // Group size = SwiGLU output width covered by one amax/scale.  Defaults to
-    // one group per call (BLOCK_N/2).  A caller may pass a smaller value so a
-    // single tile emits several groups -- required when the L1 tile is 768
-    // wide but `intermediate_hidden` only admits a 128-channel group
-    // (hy4: 2048 % 384 != 0, so the 12-wave tile must write 3 groups of 128).
-    constexpr int kGS = (kGroupSizeArg != 0) ? kGroupSizeArg : (BLOCK_N / 2);
+    // An explicit group size can subdivide a full SwiGLU tile.
+    // The last HY4 tile emits only 128 values. Reduce over those eight
+    // waves, but index its scale by the nominal group width (1920 / 384).
+    constexpr int kGroupStride = (kGroupSizeArg != 0) ? kGroupSizeArg : (BLOCK_N / 2);
+    constexpr bool kHy4Tail = N == 4096 && K == 6144 && BLOCK_N == 256 &&
+        NUM_WARPS == 8 && kGroupStride == 384 && kAdjacentGateUp && !kIsInt8;
+    constexpr int kGS = kHy4Tail ? BLOCK_N / 2 : kGroupStride;
 
     // Stage barrier for the 3-stage pipeline.  s_barrier only waits for
     // wave arrival -- it does NOT drain the wait counters -- so the
@@ -1544,7 +1545,9 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // A for both K64 halves was published by the K128 CTA barrier.
     // Use the dead slots 0 and 1 near the end of the even half to start the
     // odd half's first two LDS reads. The last even wait may leave odd row 0 pending.
-    constexpr bool kCarryAReads = kPairA128 && (kFixedScale || (kStageFullRow && kStaticFastMath)) &&
+    constexpr bool kCarryAReads = kPairA128 &&
+        (kFixedScale || (kStageFullRow && kStaticFastMath) ||
+         (N == 4096 && K == 6144 && kGS == 384)) &&
         kMSubtiles == 8 && kASlots == 4;
 
     #define COMPUTE_M_A128_HT(M, B_CUR, B_NXT, PREFETCH, EARLY_ODD)                \
@@ -2064,7 +2067,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // does not know warp_id < NUM_WARPS).
     int group_idx;
     if constexpr (kWarpsPerGroup == static_cast<int>(NUM_WARPS)) {
-        group_idx = out_base / kGS;
+        group_idx = out_base / kGroupStride;
     } else {
         group_idx = out_base / kGS + warp_id / kWarpsPerGroup;
     }
@@ -2499,7 +2502,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
 
 // ===========================================================================
 // HT group-wise dequant GEMM for L2
-// (FP8 only).  A-scale is [M, K/GROUP_SIZE] per-token-per-group instead of
+// (FP8 only).  A-scale is [M, ceil(K/GROUP_SIZE)] per-token-per-group instead of
 // per-token.  acc accumulates raw FP8 partials; at each GROUP_SIZE boundary
 // the accumulator is rescaled in place by rg = s_{g-1}/s_g (telescoping to
 // sum s_j*P_j), and the epilogue multiplies by s_last.
@@ -2575,9 +2578,13 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     constexpr int kALdsTotalBytes = kAStages * kAStageBytes;
     constexpr int kALdsTileBytes = kMmacRows * BLOCK_K;
     constexpr int kALdsRowPairStride = 128;
-    constexpr int K_OUT_ITERS = K / GROUP_SIZE;        // 24 for K=3072,GS=128
-    static_assert(GROUP_SIZE % BLOCK_K == 0 && K % GROUP_SIZE == 0,
-                  "K/GROUP_SIZE/BLOCK_K must tile evenly");
+    // HY4 has five full groups and a final K128 pair. The scale table
+    // includes that last group, even for a short M tile.
+    constexpr bool kHy4Tail = N == 6144 && K == 2048 && GROUP_SIZE == 384 &&
+        BLOCK_K == 64 && !kIsInt8;
+    constexpr int K_OUT_ITERS = (K + GROUP_SIZE - 1) / GROUP_SIZE;
+    static_assert(GROUP_SIZE % BLOCK_K == 0 && (K % GROUP_SIZE == 0 || kHy4Tail),
+                  "only the HY4 K128 tail permits a partial scale group");
     constexpr int K_IN_ITERS = GROUP_SIZE / BLOCK_K;   // 2 for GS=128,BK=64
 
     static_assert(kMSubtiles >= 2, "the HT prefetch prologue needs two M-subtiles");
@@ -2702,7 +2709,8 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         kAStages == 4 &&
         ((BLOCK_N == 768 && NUM_WARPS == 12) ||
          ((kFixedScale || kExternalAProducer) && BLOCK_N == 512 && NUM_WARPS == 8)) &&
-        kNFragments == 4 && kNumALoadsPerWarp == 1 && K_IN_ITERS == 6 && k_tiles % 6 == 0));
+        kNFragments == 4 && kNumALoadsPerWarp == 1 && K_IN_ITERS == 6 &&
+        (k_tiles % 6 == 0 || kHy4Tail)));
     static_assert(!kExternalAProducer || (kPairA128 &&
         (kFullRowMode || kFixedScale) &&
         BLOCK_N == 512 && NUM_WARPS == 8));
@@ -3296,10 +3304,16 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
             COMPUTE_K_PAIR_A128_HT(k_tile + 2, B_TRI_AT_HT, B_EVEN_AT_HT, B_ODD_AT_HT, true, false, group);
             COMPUTE_K_PAIR_A128_HT(k_tile + 4, B_ODD_AT_HT, B_TRI_AT_HT, B_EVEN_AT_HT, true, false, group);
         }
-        constexpr int kFinal = k_tiles - K_IN_ITERS;
-        COMPUTE_K_PAIR_A128_HT(kFinal, B_EVEN_AT_HT, B_ODD_AT_HT, B_TRI_AT_HT, true, true, group);
-        COMPUTE_K_PAIR_A128_HT(kFinal + 2, B_TRI_AT_HT, B_EVEN_AT_HT, B_ODD_AT_HT, true, false, group);
-        COMPUTE_K_PAIR_A128_HT(kFinal + 4, B_ODD_AT_HT, B_TRI_AT_HT, B_EVEN_AT_HT, false, false, group);
+        if constexpr (kHy4Tail) {
+            // The fifth full group prefetched both halves of the tail.
+            // Apply the last scale ratio once, then drain without a refill.
+            COMPUTE_K_PAIR_A128_HT(k_tiles - 2, B_EVEN_AT_HT, B_ODD_AT_HT, B_TRI_AT_HT, false, true, group);
+        } else {
+            constexpr int kFinal = k_tiles - K_IN_ITERS;
+            COMPUTE_K_PAIR_A128_HT(kFinal, B_EVEN_AT_HT, B_ODD_AT_HT, B_TRI_AT_HT, true, true, group);
+            COMPUTE_K_PAIR_A128_HT(kFinal + 2, B_TRI_AT_HT, B_EVEN_AT_HT, B_ODD_AT_HT, true, false, group);
+            COMPUTE_K_PAIR_A128_HT(kFinal + 4, B_ODD_AT_HT, B_TRI_AT_HT, B_EVEN_AT_HT, false, false, group);
+        }
     } else if constexpr (kUse3BufB && k_tiles >= 5) {
         constexpr int kMainTrips = (k_tiles - 2) / 3;
         constexpr int kRem = k_tiles - kMainTrips * 3;  // in {2, 3, 4}
@@ -3572,20 +3586,26 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         const int c_off0 = CombineLayout::scatter_chunk(s_warp_id, s_lane_id);
         const int valid_rows = (valid_m_u < M) ? valid_m_u : M;
         constexpr bool kInterleavedReturnScales = kInterleavedReturnTileN > 0;
-        static_assert(!kInterleavedReturnScales || kFullRowMode || kFixedScale);
+        // For groupwise Step5 the 512/1024-column GEMM tiles can straddle
+        // a 768-column wire tile. Locate each 16-byte store independently.
+        constexpr bool kGroupwisePacked = kInterleavedReturnScales && !kFullRowMode && !kFixedScale;
+        static_assert(!kGroupwisePacked || (N == 4096 && K == 1536 && !kIsInt8 && !kPackedScale &&
+                      (BLOCK_N == 512 || BLOCK_N == 1024) && !kFp8Return && !kBand64));
+        constexpr bool kCrossTile = kGroupwisePacked ||
+            (kFixedScale && kFp8Return && BLOCK_N != kInterleavedReturnTileN);
         static_assert(!kInterleavedReturnScales || kInterleavedReturnTileN == kReturnTileColumns);
         int dst_payload_base = n_block_start;
         if constexpr (kInterleavedReturnScales)
             dst_payload_base += (n_block_start / kInterleavedReturnTileN) * static_cast<int>(kReturnScaleStride);
         const int column = n_block_start + c_off0 * 16;
-        const int dst_byte_col = (kFixedScale && kFp8Return && BLOCK_N != kInterleavedReturnTileN)
+        const int dst_byte_col = kCrossTile
             ? column + packed_return_payload_padding(column) : dst_payload_base + c_off0 * 16;
-        // This writer owns a whole return tile, including a possibly short
-        // final tile, so its scales start immediately after the payload.
+        // A single-tile writer puts the scales immediately after its payload.
+        // A cross-tile writer computes the position for each scale vector.
         const int dst_scale_base = kInterleavedReturnScales
             ? dst_payload_base + BLOCK_N : N + n_block_start / 16;
         auto scale_store_offset = [&](int vec) {
-            if constexpr (kFixedScale && kFp8Return && BLOCK_N != kInterleavedReturnTileN)
+            if constexpr (kCrossTile)
                 return packed_return_scale_offset(N, n_block_start / 64 + vec * 4);
             else
                 return static_cast<uint32_t>(dst_scale_base + vec * 16);
@@ -3774,11 +3794,21 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                         // Normalize signed INT8 return to 1/64 of the L1 activation unit.
                         inv_u = kFixedReturnInv;
                     } else {
-                        const float row_scale = kFixedScale ? fixed_ht_activation_unit : SMEM_SCALE_ROW(m_loop)[0];
+                        const float input_scale = kFixedScale ? fixed_ht_activation_unit : SMEM_SCALE_ROW(m_loop)[0];
+                        // Step5 folds the row into the accumulator before reduction.
+                        const float row_scale = kGroupwisePacked ? 1.0f : input_scale;
                         float amax = 0.0f;
                         #pragma unroll
                         for (int f = 0; f < kNFragments; ++f) {
-                            if constexpr (kPackedDynamicQuant) {
+                            if constexpr (kGroupwisePacked) {
+                                // Reuse the same scaled value for peak and packing.
+                                // Preserve the register writer's (acc * row) * column order.
+                                #pragma unroll
+                                for (int i = 0; i < kMmacVgprs; ++i) {
+                                    acc[m_loop][f][i] = (acc[m_loop][f][i] * input_scale) * col_scale[f][i];
+                                    amax = fmaxf(amax, fabsf(acc[m_loop][f][i]));
+                                }
+                            } else if constexpr (kPackedDynamicQuant) {
                                 #pragma unroll
                                 for (int p = 0; p < 2; ++p) {
                                     const int i = p * 2;
@@ -3873,7 +3903,9 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                             // Shift into the FP32 binade with ULP=1. RNE then
                             // puts the signed INT8 bits in the mantissa low byte.
                             const auto quant = [&](int i) {
-                                const float q = acc[m_loop][f][i] * col_scale[f][i] * inv_u;
+                                const float q = kGroupwisePacked
+                                    ? acc[m_loop][f][i] * inv_u
+                                    : acc[m_loop][f][i] * col_scale[f][i] * inv_u;
                                 return fminf(fmaxf(q, -127.0f), 127.0f);
                             };
                             const auto rounded_byte = [&](int i) {
@@ -4023,7 +4055,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                         asm volatile("global_store_dwordx4 %0, %1, off" :: "v"(address), "v"(scale));
                     }
                 }
-            } else if (full_block_valid && (b + 1) * 2 <= kMSubtiles) {
+            } else if (full_block_valid && (b + 1) * (kGroupwisePacked ? kBandSubtiles : 2) <= kMSubtiles) {
                 vec4i p[kScatterPasses];
                 uint8_t* dst_p[kScatterPasses];
                 #pragma unroll

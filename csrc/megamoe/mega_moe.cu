@@ -1426,7 +1426,6 @@ static void fp8_mega_moe_launch(
     // The 768-column L1 tile is preferred wherever it covers the full
     // intermediate width. Widen L2 on the tuned split-tail geometry.
     const bool use_l2w12 = block_m_ht == 128 && ht_uses_wide_l2(hidden, intermediate_hidden);
-    const int block_n_ht = use_l2w12 ? 768 : 512;
     const bool is_hy4_shape = num_topk == 8 && hidden == 6144 && intermediate_hidden == 2048;
     // The pull/ring paths divide the pool capacity by BLOCK_M; the capacity
     // is aligned to the candidate-BM LCM, so catch env-chosen tiles that fall
@@ -1439,13 +1438,8 @@ static void fp8_mega_moe_launch(
                 get_l1_ring_pool_tokens(num_sms),
                 " num_sms=", num_sms,
                 ring_decode_ctx());
-    // L1-W12: 12 math warps over a 768-wide L1 tile for shapes where 2*ih does
-    // not divide by 768 but the trailing block still tiles 8 warps
-    // (hy4: 4096 = 5x768 + 256).  The 768-wide tile produces 384 SwiGLU
-    // channels and 2048 % 384 != 0, so the group is pinned to 128 (3 groups in
-    // a main tile, 1 in the tail, 16 total == ih/128) -- that also doubles the
-    // L2 groupwise rescale count, so it is env-gated and never default-on.
-    // Does not apply where the plain W12-P path already fits (2*ih % 768 == 0).
+    // Explicit L1-W12 tuning retains uniform groups of 128, including
+    // the 256-column gate/up tail. The HY4 default below has its own layout.
     const char* l1w12_env = std::getenv("DG_MEGA_HT_L1W12");
     bool use_l1w12 = (l1w12_env != nullptr)
         ? (std::atoi(l1w12_env) != 0) : false;
@@ -1475,10 +1469,7 @@ static void fp8_mega_moe_launch(
     // regression source (perf_history 2026-11-10 续3/续6/续8).  A-rereads drop
     // 8 -> 4 with unchanged A-LDS per column (16 warps x 4 fragments = 1024).
     const char* l1w16_env = std::getenv("DG_MEGA_HT_L1W16");
-    // Default-on for hy4: measured -11.5/-2.0/-8.2% on balanced 2K/4K/8K and
-    // only ~+1% under hot2 (vs +5~6% for the old 12-wave), see perf_history
-    // 续8/续9.  DG_MEGA_HT_L1W16=0 restores the 8-wave L1.  Shape gates are
-    // unconditional so an env value can only switch a valid instance off/on.
+    // HY4 keeps W16 outside the S64 W12 path and for explicit tuning.
     // W16 geometry: 1024-wide L1 tiles tile 2*ih and the 512 group tiles ih.
     // hy4 (4096/2048) and step5 (3072/1536) satisfy it; V4.1 (4608/2304) does
     // not (ih % 512 != 0), so no shape whitelist is needed for correctness --
@@ -1490,15 +1481,35 @@ static void fp8_mega_moe_launch(
         intermediate_hidden % 512 == 0;
     const bool is_step5_shape = (num_topk == 8 && hidden == 4096 &&
                                  intermediate_hidden == 1536);
-    const bool l1w16_default_on = is_hy4_shape || is_step5_shape;
+    const char* w16l2w16_env = std::getenv("DG_MEGA_HT_W16_L2W16");
+    const char* l1w16_min_env = std::getenv("DG_MEGA_HT_L1W16_MIN_TOKENS");
+    const char* w16l2_env = std::getenv("DG_MEGA_HT_W16_L2W12");
+    // HY4 on S64: both GEMMs use 12 waves. Five 768-column gate/up tiles
+    // and one 256-column tail produce five FP8 groups of 384 and one of 128.
+    // Existing tuning overrides keep selecting their original kernels.
+    const bool use_hy4_w12 = is_hy4_shape && use_ht && !is_int8 && adjacent_gate_up &&
+        !use_ring_buffer && DG_MEGAMOE_DBUG == 0 && num_sms == 64 && num_ranks == 8 &&
+        num_experts_per_rank == 32 && block_m_ht == 128 &&
+        sel_tokens >= 1024 && sel_tokens <= 8192 && !dispatch_env &&
+        !l1w16_env && !l1w16_min_env && !w16l2w16_env && !w16l2_env && !l1w12_env;
+    if (use_hy4_w12) n_disp_sms = 6;
+    const int block_n_ht = (use_l2w12 || use_hy4_w12) ? 768 : 512;
+    // With the vector INT8 return, Step5 W12P uses fewer spills than W16
+    // and wins on S64 EP8 at 1K through 8K. Keep explicit W16 tuning intact.
+    const bool prefer_step5_w12 = is_step5_shape && use_ht && packed_return_supported &&
+        !use_ring_buffer && num_sms == 64 && num_ranks == 8 && num_experts_per_rank == 44 &&
+        block_m_ht == 128 && sel_tokens >= 1024 && sel_tokens <= 8192 &&
+        !l1w16_min_env && !w16l2w16_env;
+    const bool l1w16_default_on = (is_hy4_shape && !use_hy4_w12) ||
+        (is_step5_shape && !prefer_step5_w12);
     // Capacity gate: the 4 x 1024-wide tiles need enough m-blocks per expert to
     // fill 16 warps.  Same-batch A/B (perf_history 续10): +21% at 128, +22% at
     // 256, -1.8% at 512, -4.9% at 1024, -11.5% at 2048 (balanced), so 1024 is
     // the first clearly positive bucket.  step5 routes fewer rows per expert
     // (0.182*T vs hy4's 0.25*T), so its default starts one notch higher.
     // DG_MEGA_HT_L1W16_MIN_TOKENS overrides both.
-    const int64_t l1w16_min_tokens = std::getenv("DG_MEGA_HT_L1W16_MIN_TOKENS")
-        ? std::atoll(std::getenv("DG_MEGA_HT_L1W16_MIN_TOKENS"))
+    const int64_t l1w16_min_tokens = l1w16_min_env
+        ? std::atoll(l1w16_min_env)
         : (is_step5_shape ? 2048 : 1024);
     const bool use_l1w16 = l1w16_shape_ok &&
         (sel_tokens >= l1w16_min_tokens) &&
@@ -1507,7 +1518,6 @@ static void fp8_mega_moe_launch(
     // W16 + L2-W12X: L1 1024/16w (4 tiles) and L2 768/12w (8 tiles, 6144 =
     // 8x768, no tail).  L2 widening measured -1.5..-3.1% under skew (续6) and
     // should cancel the last ~1% W16 loss at 2048/4096; group stays 512.
-    const char* w16l2_env = std::getenv("DG_MEGA_HT_W16_L2W12");
     const bool use_w16_l2w12 = (w16l2_env != nullptr) &&
         (std::atoi(w16l2_env) != 0) && (block_m_ht == 128) && !is_int8 &&
         (2 * intermediate_hidden) % 1024 == 0 &&
@@ -1516,8 +1526,7 @@ static void fp8_mega_moe_launch(
     // tail).  All 16 warps now take part in L2 as well -- this needs the
     // l2_math_warps fix in mega_moe_kernel_unified.cuh, otherwise only the
     // first 8 warps compute and the remaining columns hold stale scratch.
-    // Shares the W16 shape/capacity gates; env-only and default off.
-    const char* w16l2w16_env = std::getenv("DG_MEGA_HT_W16_L2W16");
+    // Shares the W16 shape/capacity gates.
     // step5 (hidden 4096 = 4x1024, L2 K = ih = 1536 short) measurably prefers
     // the 1024/16-warp L2: -5.3% balanced 8192 / -6.9% skew 4096 vs the 512/8w
     // L2 (perf_history 2026-11-20), i.e. the opposite sign from hy4 (+3.5%).
@@ -2322,7 +2331,14 @@ static void fp8_mega_moe_launch(
         #undef DG_MEGA_KRING
     } else {
         #define DG_MEGA_KRING false
-        DG_MEGA_DISPATCH_TABLE();
+#if !defined(DG_MEGA_SKIP_HT) && !DG_MEGAMOE_DBUG
+        if (use_hy4_w12) {
+            LAUNCH_HT_UNIFIED(64, 8, 6144, 2048, 6, 128, 12, 768, 12, 768, false, 32, 8, 768, 12, 384, false, 0);
+        } else
+#endif
+        {
+            DG_MEGA_DISPATCH_TABLE();
+        }
         #undef DG_MEGA_KRING
     }
     #undef DG_MEGA_DISPATCH_TABLE

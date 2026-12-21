@@ -837,17 +837,19 @@ void mega_moe_fp8_kernel_unified(
                   "unified HT requires BM divisible by 16, BM >= 64 and BK=64");
     static_assert(!kLLGemm || (BLOCK_N == 256 && BLOCK_K == 64),
                   "unified LL requires BN=256/BK=64");
-    // HT group-quant granularity equals one fused-GEMM call's output width:
-    // every L1 call produces exactly one scale group, and the L2 groupwise
-    // GEMM consumes the same granularity.
-    // Group-quant granularity: one fused L1 call's SwiGLU output width by
-    // default.  Overridable because a 768-wide L1 tile yields 384 channels,
-    // which does not divide ih = 2048 (hy4) -- there the caller pins 128 and
-    // a single tile emits several groups (kGS/kWarpsPerGroup in the epilogue,
-    // 768/2 = 3 x 128; the 256-wide tail emits one).
+    // Default to the SwiGLU output width of one L1 tile. An explicit
+    // group can subdivide each tile or have a shorter final group.
     constexpr uint32_t kHTGroupSize =
         (kHTGroupSizeArg != 0) ? kHTGroupSizeArg : (kL1BlockN / 2);
-    constexpr uint32_t kL2Groups = L2_SHAPE_K / kHTGroupSize;
+    // HY4 S64 assigns one dynamic FP8 scale to each L1 tile, including
+    // the 256-column gate/up tail. L2 consumes 5 x K384 + K128.
+    constexpr bool kHy4W12 = kNumSMs == 64 && kNumRanks == 8 && kNumExpertsPerRank == 32 &&
+        kNumTopk == 8 && kHidden == 6144 && kIntermediateHidden == 2048 &&
+        !kUseRingBuffer && !kIsInt8 && kAdjacentGateUp && BLOCK_M == 128 && BLOCK_K == 64 &&
+        kNumTotalWarps == 12 && kNumMathWarps == 12 && kL1BlockN == 768 &&
+        kL1HasTail && kL1TailN == 256 && kL1TailWarps == 8 && kUseL2W12X && kHTGroupSize == 384;
+    constexpr uint32_t kL2Groups = (L2_SHAPE_K + kHTGroupSize - 1) / kHTGroupSize;
+    static_assert(!kHy4W12 || (kNumL1BlockNs == kL2Groups && kL2Groups == 6));
     static_assert(kL1BlockN % (kNumMathWarps * 16) == 0,
                   "L1 tile width must divide evenly by the L1 math-warp count * 16");
     static_assert(kBlockNTile % (kNumMathWarpsL2 * 16) == 0,
@@ -897,7 +899,7 @@ void mega_moe_fp8_kernel_unified(
     static_assert(kL2TailOverlap < BLOCK_N, "L2 tail overlap must stay below one tile");
     static_assert(L1_SHAPE_K % BLOCK_K == 0, "hidden must divide evenly by BLOCK_K");
     static_assert(L2_SHAPE_K % BLOCK_K == 0, "intermediate_hidden must divide evenly by BLOCK_K");
-    static_assert(L2_SHAPE_K % kHTGroupSize == 0,
+    static_assert(kHy4W12 || L2_SHAPE_K % kHTGroupSize == 0,
                   "intermediate_hidden must divide evenly by the L1 group size (BLOCK_N/2)");
     static_assert(kIntermediateHidden % kGroupQuantSize == 0,
                   "intermediate_hidden must divide evenly by kGroupQuantSize");
@@ -1051,11 +1053,11 @@ void mega_moe_fp8_kernel_unified(
         kPeerDeltaSlots * sizeof(int64_t) + BLOCK_M * sizeof(uint8_t*) +
         2048u + kDynamicCounterBytes;
     constexpr bool kPairAFits = DG_MEGAMOE_DBUG == 0 && kPairLdsBytes <= 64u * 1024u;
-    constexpr bool kL1PairA128 = kPairAFits && kL1ShortRows &&
+    constexpr bool kL1PairA128 = kPairAFits && (kL1ShortRows || kHy4W12) &&
         (BLOCK_M == 128 || kFullRowScale) &&
         L1_SHAPE_K % (2u * BLOCK_K) == 0 && kAStagesHT == 4;
     constexpr bool kL2PairA128 = kPairAFits && kL2ShortRows &&
-        kHTGroupSize == 6u * BLOCK_K && L2_SHAPE_K % kHTGroupSize == 0 && kAStagesHT == 4;
+        kHTGroupSize == 6u * BLOCK_K && (L2_SHAPE_K % kHTGroupSize == 0 || kHy4W12) && kAStagesHT == 4;
     constexpr uint32_t kALdsBytes = (kL1PairA128 || kL2PairA128)
         ? kAPairBytes : kAStagesHT * BLOCK_M * BLOCK_K;
     // The wave masks, 6-by-7 tile traversal and the reclaimed scale storage
@@ -1073,7 +1075,15 @@ void mega_moe_fp8_kernel_unified(
         supports_ht_packed_return(kHidden, kIntermediateHidden);
     constexpr bool kMmacReturnOrder = kUniformReturnShape &&
         use_mmac_return_order(kHidden, kIntermediateHidden);
-    constexpr bool kStagedReturn = kUniformReturnShape && !kWideRowScale;
+    // Step5: coalesce the group-64 INT8 scatter in the retired A tile.
+    // Keep the common 768-column wire format even when a peer uses BM64.
+    constexpr bool kStep5PackedScatter = kNumSMs == 64 && kNumRanks == 8 &&
+        kNumExpertsPerRank == 44 && kNumTopk == 8 && kHidden == 4096 &&
+        kIntermediateHidden == 1536 && !kUseRingBuffer && kAdjacentGateUp &&
+        kUniformReturnShape && DG_MEGAMOE_DBUG == 0 && BLOCK_M == 128 &&
+        BLOCK_K == 64 && !kUseL2W12X && BLOCK_N == kNumMathWarpsL2 * 64 &&
+        (BLOCK_N == 512 || BLOCK_N == 1024);
+    constexpr bool kStagedReturn = kUniformReturnShape && !kWideRowScale && !kStep5PackedScatter;
     constexpr bool kLLPacked = kStagedReturn && kLLGemm && BLOCK_N == kLLPackedTileColumns;
     constexpr bool kHTDirectPacked = kStagedReturn && !kLLGemm && !kUseL2W12X &&
         BLOCK_M != 256 && BLOCK_N == kNumMathWarpsL2 * 64;
@@ -1099,12 +1109,15 @@ void mega_moe_fp8_kernel_unified(
                   "S64 full-row mode requires a dynamic INT8 return");
     // Leave space in the BF16-sized slot for base alignment and one 64 B
     // scale line per tile. Both payload and sideband start on a 64 B boundary.
-    constexpr bool kInterleavedReturnScales = kWideRowScale &&
-        kL2ShortRows && kL2WideN == kReturnTileColumns &&
-        (!kL2HasTail || kL2TailN == 512) &&
+    constexpr bool kInterleavedReturnScales =
+        (kStep5PackedScatter || (kWideRowScale && kL2ShortRows &&
+         kL2WideN == kReturnTileColumns && (!kL2HasTail || kL2TailN == 512))) &&
         (kReturnScaleStride - 1 + kHidden +
          ((kHidden + kReturnTileColumns - 1) / kReturnTileColumns) * kReturnScaleStride <= 2 * kHidden);
-    static_assert(!kWideRowScale || (kUseInt8Combine && kInterleavedReturnScales));
+    static_assert(!kHy4W12 || (kUseInt8Combine && !kInterleavedReturnScales),
+                  "HY4 uses the existing group-64 INT8 payload with a trailing scale array");
+    static_assert(!(kWideRowScale || kStep5PackedScatter) ||
+                  (kUseInt8Combine && kInterleavedReturnScales));
     static_assert(!kStaticFastMath || kFullRowScale);
     static_assert(!kFullRowScale || kWideRowScale || kHTDirectPacked);
     auto return_row_base = [combine_return](const void* slot) {
@@ -2174,7 +2187,7 @@ void mega_moe_fp8_kernel_unified(
                     ? ((n_blk < kNumWideL1Tiles) ? kNumMathWarps : 8u)
                     : (l1_tail ? kL1TailWarps : kNumMathWarps);
                 if (epilogue_warp_idx < l1_math_warps) {
-                    constexpr int kL1Groups = kIntermediateHidden / kHTGroupSize;
+                    constexpr int kL1Groups = kL2Groups;
                     if constexpr (BLOCK_M == 256) {
                         // Dedicated BM256 path: 8 math warps, each covering
                         // all 256 rows x 32 cols (acc[16][2]).
@@ -2235,6 +2248,41 @@ void mega_moe_fp8_kernel_unified(
                                     static_cast<int32_t>(kNumWideL1Tiles * kL1BlockN +
                                         (n_blk - kNumWideL1Tiles) * kNarrowL1BlockN));
                             }
+                        } else if constexpr (kHy4W12) {
+                            // The tail uses eight math waves and the original K64
+                            // pipeline. Only the full-width 12-wave tile can pair
+                            // K loads without changing the mirror barrier count.
+                            auto compute = [&](auto rows_tag, auto min_rows_tag) {
+                                constexpr int rows = decltype(rows_tag)::value;
+                                auto tile = [&](auto tail_tag) {
+                                    constexpr bool tail = decltype(tail_tag)::value;
+                                    gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
+                                             rows, tail ? kL1TailN : kL1BlockN, BLOCK_K,
+                                             tail ? kL1TailWarps : kNumMathWarps,
+                                             kIsInt8, true, kAStagesHT, kHTGroupSize,
+                                             false, kRegOptTileKernel, !tail && kL1PairA128 && rows >= 64,
+                                             kAdjacentGateUp, false, decltype(min_rows_tag)::value>(
+                                        matrixA, matrixB, 0,
+                                        matrixA_scale, matrixB_scale,
+                                        0, tail ? kL1TailTileN : n_blk, valid_m,
+                                        scheduler.get_num_tokens(expert_idx),
+                                        math_warp_offset,
+                                        slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
+                                        slices.l2_sf_buffer.get_data_buffer<float>(0),
+                                        m_idx, kL1Groups, kIntermediateHidden,
+                                        smem_math_amax, a_lds_ht,
+                                        &smem_bar_count, &smem_bar_sense,
+                                        activation_clamp, fast_math);
+                                };
+                                if (l1_tail) tile(std::true_type{});
+                                else tile(std::false_type{});
+                            };
+                            // Specialize the common small remainder. More M variants
+                            // raise VGPR pressure in the shared kernel.
+                            if (valid_m <= 32)
+                                compute(std::integral_constant<int, 32>{}, std::integral_constant<int, 0>{});
+                            else
+                                compute(std::integral_constant<int, BLOCK_M>{}, std::integral_constant<int, 33>{});
                         } else if constexpr (kL1HasTail) {
                             if (l1_tail) {
                                 // Trailing kL1TailN-wide block on kL1TailWarps
@@ -2455,7 +2503,8 @@ void mega_moe_fp8_kernel_unified(
         };
         if constexpr (kLLGemm) {
             scheduler.for_each_l1_block(run_l1_tile);
-        } else if constexpr (kS64HT) {
+        } else if constexpr (kS64HT || kHy4W12) {
+            // HY4 fits in a single page of the same expert prefix scheduler.
             scheduler.template for_each_l1_block_s64<kFullRowStageBlocks>(
                 workspace.get_l1_tile_cursor_ptr(), &smem_tile_id, run_l1_tile, true);
         } else {
@@ -3027,7 +3076,8 @@ void mega_moe_fp8_kernel_unified(
                                  kHTGroupSize, BLOCK_M, BLOCK_N, BLOCK_K,
                                  kNumMathWarpsL2, kIsInt8, true, kAStagesHT, kRegOptTileKernel,
                                  kL2DirectScatter, kALdsBytes, kUseInt8Combine,
-                                 false, false, false, kFullRowScale>(
+                                 false, false, false, kFullRowScale, false, false,
+                                 kStep5PackedScatter ? kReturnTileColumns : 0>(
                             matrixA, matrixB, 0,
                             matrixA_scale, matrixB_scale,
                             0, n_blk, valid_m, l2_output,
@@ -3565,10 +3615,18 @@ void mega_moe_fp8_kernel_unified(
                                 const int32_t q1 = static_cast<int8_t>(word >> 8);
                                 const int32_t q2 = static_cast<int8_t>(word >> 16);
                                 const int32_t q3 = word >> 24;
-                                acc[w * 4 + 0] += eff_s * static_cast<float>(q0);
-                                acc[w * 4 + 1] += eff_s * static_cast<float>(q1);
-                                acc[w * 4 + 2] += eff_s * static_cast<float>(q2);
-                                acc[w * 4 + 3] += eff_s * static_cast<float>(q3);
+                                if constexpr (kStep5PackedScatter) {
+                                    // Match the staged reader's single rounding per routed slot.
+                                    acc[w * 4 + 0] = fmaf(eff_s, static_cast<float>(q0), acc[w * 4 + 0]);
+                                    acc[w * 4 + 1] = fmaf(eff_s, static_cast<float>(q1), acc[w * 4 + 1]);
+                                    acc[w * 4 + 2] = fmaf(eff_s, static_cast<float>(q2), acc[w * 4 + 2]);
+                                    acc[w * 4 + 3] = fmaf(eff_s, static_cast<float>(q3), acc[w * 4 + 3]);
+                                } else {
+                                    acc[w * 4 + 0] += eff_s * static_cast<float>(q0);
+                                    acc[w * 4 + 1] += eff_s * static_cast<float>(q1);
+                                    acc[w * 4 + 2] += eff_s * static_cast<float>(q2);
+                                    acc[w * 4 + 3] += eff_s * static_cast<float>(q3);
+                                }
                             }
                         }
                     }
