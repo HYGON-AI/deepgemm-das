@@ -37,7 +37,7 @@ jobs:
       AICC_BASE_URL: ${{ vars.AICC_BASE_URL }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v4.4.0
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
 
