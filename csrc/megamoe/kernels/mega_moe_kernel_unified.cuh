@@ -2191,11 +2191,9 @@ void mega_moe_fp8_kernel_unified(
                 // L1 tile role: the trailing block (only when 2*ih does not
                 // divide by the L1 tile width) is kL1TailN wide and runs on 8
                 // math warps, the other kNumMathWarps-8 warps mirror its
-                // s_barriers.  Both variants carry the same barrier count
-                // (kL1GemmStageBars + kEpiRounds + kAmaxOnALds, where
-                // kAmaxOnALds is true for both via kAStagesHT == 4), so the
-                // mirror loop below stays untouched.
+                // s_barriers. Share the HY4 row choice with the mirror waves.
                 const bool l1_tail = kL1HasTail && (n_blk == kNumL1BlockNs - 1);
+                const bool hy4_m32 = kHy4W12 && valid_m <= 32;
                 // Mixed tiling runs the narrow 512-wide tiles with the standard
                 // 8-warp GEMM; the remaining warps only mirror its barriers.
                 const uint32_t l1_math_warps = kL1Mixed
@@ -2264,9 +2262,7 @@ void mega_moe_fp8_kernel_unified(
                                         (n_blk - kNumWideL1Tiles) * kNarrowL1BlockN));
                             }
                         } else if constexpr (kHy4W12) {
-                            // The tail uses eight math waves and the original K64
-                            // pipeline. Only the full-width 12-wave tile can pair
-                            // K loads without changing the mirror barrier count.
+                            // Eight tail waves cover all eight M16 panels of a K128 pair.
                             auto compute = [&](auto rows_tag, auto min_rows_tag) {
                                 constexpr int rows = decltype(rows_tag)::value;
                                 auto tile = [&](auto tail_tag) {
@@ -2275,7 +2271,7 @@ void mega_moe_fp8_kernel_unified(
                                              rows, tail ? kL1TailN : kL1BlockN, BLOCK_K,
                                              tail ? kL1TailWarps : kNumMathWarps,
                                              kIsInt8, true, kAStagesHT, kHTGroupSize,
-                                             false, kRegOptTileKernel, !tail && kL1PairA128 && rows >= 64,
+                                             false, kRegOptTileKernel, kL1PairA128 && rows == 128,
                                              kAdjacentGateUp, false, decltype(min_rows_tag)::value>(
                                         matrixA, matrixB, 0,
                                         matrixA_scale, matrixB_scale,
@@ -2294,7 +2290,7 @@ void mega_moe_fp8_kernel_unified(
                             };
                             // Specialize the common small remainder. More M variants
                             // raise VGPR pressure in the shared kernel.
-                            if (valid_m <= 32)
+                            if (hy4_m32)
                                 compute(std::integral_constant<int, 32>{}, std::integral_constant<int, 0>{});
                             else
                                 compute(std::integral_constant<int, BLOCK_M>{}, std::integral_constant<int, 33>{});
@@ -2423,9 +2419,7 @@ void mega_moe_fp8_kernel_unified(
                 } else {
                     // The GEMM uses the all-wave hardware s_barrier; non-math
                     // warps must execute the same number of barrier calls.
-                    // K / BLOCK_K barriers per call (one per half-iteration,
-                    // epilogue drains included).  The fused variant adds one
-                    // more (row-amax reduction).
+                    // HY4 M128 tail publishes once per pair. M32 still uses K64.
                     constexpr int kL1GemmStageBars = L1_SHAPE_K / BLOCK_K;
                     constexpr int kMirrorTileFrags = kL1Mixed
                         ? (kNarrowL1BlockN / (8 * 16))
@@ -2436,8 +2430,9 @@ void mega_moe_fp8_kernel_unified(
                         : (kMirrorHalfWave
                               ? ((kRegOptTileKernel && (kRegOptMask & 2)) ? 2 : 1)
                               : ((kRegOptTileKernel && (kRegOptMask & 2)) ? 4 : 2));
-                    constexpr int kL1BarriersPerCall = kL1GemmStageBars + kEpiRounds;
-                    for (int i = 0; i < kL1BarriersPerCall; ++i)
+                    const bool paired_tail = kHy4W12 && kL1PairA128 && l1_tail && !hy4_m32;
+                    const int stage_bars = paired_tail ? kL1GemmStageBars / 2 : kL1GemmStageBars;
+                    for (int i = 0; i < stage_bars + kEpiRounds; ++i)
                         asm volatile("s_barrier\n\t" ::: "memory");
                 }
             }  // kLLGemm L1 family

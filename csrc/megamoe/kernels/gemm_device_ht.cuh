@@ -1139,8 +1139,10 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     constexpr bool kUse3BufB = !kRegOptTile && (kMSubtiles >= 4 || (kS64HT && kPairA128)) && kMSubtiles <= 8 && kNFragMax <= 4;
     constexpr int kBPrefetchStep = kMSubtiles == 8 ? 2 : 1;
     static_assert(!kPairA128 || (!kIsInt8 && kUse3BufB && kAllWaveBarrier &&
-        (kS64HT || BLOCK_M >= 64) && BLOCK_M <= 128 && BLOCK_N == 768 && NUM_WARPS == 12 && kAStages == 4 &&
-        kNFragments == 4 && kNumALoadsPerWarp == 1 && k_tiles % 2 == 0));
+        (kS64HT || BLOCK_M >= 64) && BLOCK_M <= 128 && kAStages == 4 &&
+        ((BLOCK_N == 768 && NUM_WARPS == 12 && kNFragments == 4) ||
+         (kHy4Tail && BLOCK_M == 128 && kNFragments == 2)) &&
+        kNumALoadsPerWarp == 1 && k_tiles % 2 == 0));
     BOperandHT b_even0, b_even1, b_even2, b_even3;
     BOperandHT b_odd0, b_odd1, b_odd2, b_odd3;
     BOperandHT b_tri0, b_tri1, b_tri2, b_tri3;
@@ -1570,9 +1572,9 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                 if constexpr (carry && (M) >= 6) {                                 \
                     READ_A_K128_HT(next_lane, (M) - 6, (M) - 6);                   \
                 }                                                                  \
-                constexpr int frag = (M) * 4 / kMSubtiles;                         \
+                constexpr int frag = (M) * kNFragments / kMSubtiles;               \
                 if constexpr ((PREFETCH) && ((M) == 0 ||                           \
-                              frag != ((M) - 1) * 4 / kMSubtiles)) {               \
+                              frag != ((M) - 1) * kNFragments / kMSubtiles)) {     \
                     LOAD_B_FRAG_HT(frag, B_NXT);                                   \
                 }                                                                  \
             }                                                                      \
