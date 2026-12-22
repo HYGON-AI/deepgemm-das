@@ -403,23 +403,25 @@ static __device__ __forceinline__ void accumulate_return_four(
     acc[3] = out_hi[1];
 }
 
-// The two waves for a token each read 40 scale groups and five 512-byte
-// stripes. Fetch the next stripes while combining the current one. A masked
+// Two waves split a token into half rows of 512-byte stripes. A masked
 // slot is allocated but may contain arbitrary bytes from an earlier launch.
-template <uint32_t kTopk>
+template <uint32_t kTopk, uint32_t kHidden>
 static __device__ __forceinline__ void combine_s64_l2_returns(
     hip_bfloat16* y, const BufferSlices& slices, uint32_t num_tokens,
     uint32_t sm, uint32_t warp, uint32_t lane) {
-    static_assert(kTopk == 3 || kTopk == 6);
-    constexpr uint32_t kTokenBytes = 5120 * sizeof(hip_bfloat16);
-    constexpr uint32_t kStripes = 5, kPrefetch = 3;
+    constexpr bool kHy4 = kHidden == 6144 && kTopk == 8;
+    static_assert(kHy4 || (kHidden == 5120 && (kTopk == 3 || kTopk == 6)));
+    constexpr uint32_t kTokenBytes = kHidden * sizeof(hip_bfloat16);
+    constexpr uint32_t kStripes = kHidden / (2 * 512), kPrefetch = 3;
+    constexpr uint32_t kSlots = kHy4 ? kPrefetch : kStripes;
+    constexpr uint32_t kGroupsPerWave = kHidden / (2 * 64);
     constexpr uint32_t kTokensPerBlock = 12 / 2;
     using Payload = __attribute__((__vector_size__(8))) int32_t;
     auto uniform = [](uint64_t p) {
         return static_cast<uint64_t>(broadcast_lane0(static_cast<uint32_t>(p))) |
               (static_cast<uint64_t>(broadcast_lane0(static_cast<uint32_t>(p >> 32))) << 32);
     };
-    const uint32_t start = (warp & 1u) * 2560;
+    const uint32_t start = (warp & 1u) * (kHidden / 2);
     const auto base = uniform(align_u64(reinterpret_cast<uint64_t>(slices.combine_token_buffer.base),
                                         kReturnScaleStride));
     const auto out = uniform(reinterpret_cast<uint64_t>(y));
@@ -427,7 +429,8 @@ static __device__ __forceinline__ void combine_s64_l2_returns(
     const auto indices = uniform(reinterpret_cast<uint64_t>(slices.input_topk_idx_buffer.base));
     // Replicate a valid lane for unused entries. All lanes then issue the
     // same loads with no masked register merge before the explicit wait.
-    const uint32_t scale_offset = packed_return_scale_offset(5120, start / 64 + (lane < 40 ? lane : 0));
+    const uint32_t scale_offset = packed_return_scale_offset(
+        kHidden, start / 64 + (lane < kGroupsPerWave ? lane : 0));
     const uint32_t dst = (start + restored_return_column(lane * 8)) * sizeof(hip_bfloat16);
     uint32_t offset[kStripes];
     #pragma unroll
@@ -448,19 +451,19 @@ static __device__ __forceinline__ void combine_s64_l2_returns(
                      : "=v"(weight) : "v"(route * 4), "s"(weights) : "memory");
 
         uint64_t slot[kTopk];
-        Payload data[kStripes][kTopk];
+        Payload data[kSlots][kTopk];
         float scales[kTopk];
         auto fetch = [&](uint32_t j) __attribute__((always_inline)) {
             #pragma unroll
             for (uint32_t k = 0; k < kTopk; ++k) {
                 asm volatile("global_load_dwordx2 %0, %1, %2"
-                             : "=v"(data[j][k]) : "v"(offset[j]), "s"(slot[k]) : "memory");
+                             : "=v"(data[j % kSlots][k]) : "v"(offset[j]), "s"(slot[k]) : "memory");
             }
         };
 
         #pragma unroll
         for (uint32_t k = 0; k < kTopk; ++k) {
-            slot[k] = base + (static_cast<uint64_t>(token) * kTopk + k) * packed_row_bytes(5120);
+            slot[k] = base + (static_cast<uint64_t>(token) * kTopk + k) * packed_row_bytes(kHidden);
             asm volatile("global_load_dword %0, %1, %2"
                          : "=v"(scales[k]) : "v"(scale_offset), "s"(slot[k]) : "memory");
         }
@@ -500,14 +503,17 @@ static __device__ __forceinline__ void combine_s64_l2_returns(
             __builtin_amdgcn_sched_barrier(0);
             asm volatile("s_waitcnt vmcnt(%0) lgkmcnt(0)" :: "n"(pending * kTopk) : "memory");
             __builtin_amdgcn_sched_barrier(0);
-            if (j + kPrefetch < kStripes) fetch(j + kPrefetch);
+            if (!kHy4 && j + kPrefetch < kStripes) fetch(j + kPrefetch);
             float acc[8] = {};
             #pragma unroll
             for (uint32_t k = 0; k < kTopk; ++k) {
-                asm volatile("" : "+v"(factors[k]), "+v"(data[j][k]));
-                accumulate_return_four(acc, data[j][k][0], factors[k]);
-                accumulate_return_four(acc + 4, data[j][k][1], factors[k]);
+                auto& payload = data[j % kSlots][k];
+                asm volatile("" : "+v"(factors[k]), "+v"(payload));
+                accumulate_return_four(acc, payload[0], factors[k]);
+                accumulate_return_four(acc + 4, payload[1], factors[k]);
             }
+            // HY4 reuses this stripe's slot only after consuming every route.
+            if (kHy4 && j + kPrefetch < kStripes) fetch(j + kPrefetch);
             megamoe_vec4i_t packed;
             #pragma unroll
             for (uint32_t i = 0; i < 4; ++i)
@@ -3447,12 +3453,15 @@ void mega_moe_fp8_kernel_unified(
         }
     }
 
-    if constexpr (kS64HT) {
-        combine_s64_l2_returns<kNumTopk>(y, slices, num_tokens,
-                                         sm_idx, warp_idx, lane);
-        DG_PROF_TS(15);
-        DG_PHASE(50, 0);
-        return;
+    if constexpr (kS64HT || (kHy4W12 && kUseInt8Combine &&
+                            kInterleavedReturnScales && kMmacReturnOrder)) {
+        if (kS64HT || combine_return != HTCombineReturn::Bf16) {
+            combine_s64_l2_returns<kNumTopk, kHidden>(y, slices, num_tokens,
+                                                      sm_idx, warp_idx, lane);
+            DG_PROF_TS(15);
+            DG_PHASE(50, 0);
+            return;
+        }
     }
 
     // Combine: y[token] = sum_k(topk_weights[k] * combine[k, token, :])
