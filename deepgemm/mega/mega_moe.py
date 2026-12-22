@@ -668,8 +668,8 @@ class SymmBuffer:
 
         # 4. Signal buffer for the rank barrier: it must be remote-writable too,
         #    so it follows the same transport as the data buffer.
-        #    Need 4 independent barrier slots (dispatch pre-pull, epilogue
-        #    pre-combine, post-cleanup, spare) × num_ranks int slots
+        #    Four rows of num_ranks int slots. WFP4A8 uses two rows per
+        #    epoch parity for the pre-pull and pre-combine barriers.
         signal_num_bytes = _align(max(group.size(), 4) * 4 * 4, 128)
         if use_fabric:
             signal_ptr, signal_handle = (
@@ -812,6 +812,11 @@ def get_symm_buffer_for_mega_moe(
     ``quant_mode`` is the framework-facing alias of the native ``mode``
     argument.  W4A8 capacity is rounded up to 64 so the symmetric layout and
     the pooled-row upper bound stay aligned with the 64-row expert segments.
+
+    For WFP4A8, all ranks must use the same capacity and launch order.
+    Queue preprocessing, forward calls and graph replays on one stream per
+    buffer, or order them with events. The device rotates peer-write slots
+    automatically. Concurrent forwards require separate buffers.
     """
     if quant_mode is not None:
         if quant_mode not in ("w4a8", "wfp4a8", "fp8", "w8a8"):
@@ -1574,6 +1579,13 @@ def _wfp4a8_mega_moe(
 
     Consumes HIPC N32 + TILE256 packed weights and raw per-output-channel
     FP32 scales. BF8 Packed8 has two trailing singleton dimensions.
+
+    Tuned EP4 and EP8 BF8 launches select the wave count, dispatch shard
+    count and L1 prepull settings from the local input length. EP8 also
+    accounts for the shared buffer capacity when choosing the kernel.
+    Setting W4A8_WFP4A8_W8 (0 for four waves,
+    1 for eight), W4A8_GRID, W4A8_NDISP, W4A8_L1_PREPULL_EXPERTS or
+    W4A8_L1_PULL_SMS preserves the manual launch policy.
     """
     if not hasattr(_C, "wfp4a8_mega_moe"):
         raise RuntimeError(

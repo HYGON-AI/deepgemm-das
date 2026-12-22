@@ -5,16 +5,17 @@
 
 Check FP8 preprocessing, dispatch, both FP4 x FP8 projections, SwiGLU,
 groupwise FP8 quantization and combine against a distributed PyTorch reference.
-The CI modes default to EP8 and all token counts.
+By default, all modes use one EP rank per device visible to PyTorch.
+The CI modes run all token counts by default.
 
     python3 op_test/ci_test/test_mega_moe_wfp4a8.py --acc
     python3 op_test/ci_test/test_mega_moe_wfp4a8.py --per
     python3 op_test/ci_test/test_mega_moe_wfp4a8.py --per --num-ranks 4 --tokens 512
 
-Standalone runs default to EP8 and 512 tokens, without writing a CSV.
+Standalone runs default to 512 tokens per rank, without writing a CSV.
 
     python3 op_test/ci_test/test_mega_moe_wfp4a8.py 4 512 --ngroup 3
-    python3 op_test/ci_test/test_mega_moe_wfp4a8.py 8 512 --bench-only
+    python3 op_test/ci_test/test_mega_moe_wfp4a8.py --bench-only
 """
 
 import argparse
@@ -306,10 +307,10 @@ def parse_args():
     mode.add_argument("--per", action="store_true",
                       help="benchmark and write test_mega_moe_wfp4a8.csv in the current directory")
     mode.add_argument("--bench-only", action="store_true", help="standalone benchmark without CSV output")
-    parser.add_argument("ranks", type=int, nargs="?", help="standalone EP size (default: 8)")
+    parser.add_argument("ranks", type=int, nargs="?", help="standalone EP size (default: all visible devices)")
     parser.add_argument("count", type=int, nargs="?", help="standalone tokens per rank (default: 512)")
     parser.add_argument("--mode", choices=("wfp4a8",), default="wfp4a8", help=argparse.SUPPRESS)
-    parser.add_argument("--num-ranks", type=int, help="EP size (default: 8)")
+    parser.add_argument("--num-ranks", type=int, help="EP size (default: all visible devices)")
     parser.add_argument("--tokens", type=int, help="run a single token count per rank")
     parser.add_argument("--peak-tflops", type=float, help="override the single-device FP8 peak")
     add_case_arguments(parser)
@@ -318,8 +319,13 @@ def parse_args():
         if args.num_ranks is not None or args.tokens is not None:
             parser.error("use either positional ranks/count or --num-ranks and --tokens")
         args.num_ranks, args.tokens = args.ranks, args.count
+    device_count = torch.cuda.device_count()
+    if device_count == 0:
+        parser.error("no devices visible to PyTorch")
     if args.num_ranks is None:
-        args.num_ranks = 8
+        args.num_ranks = device_count
+    elif args.num_ranks > device_count:
+        parser.error(f"requested {args.num_ranks} ranks but only {device_count} devices are visible to PyTorch")
     if args.tokens is None:
         args.tokens = TOKENS if args.acc or args.per else 512
     args.bench_only = args.per or args.bench_only

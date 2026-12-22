@@ -118,7 +118,8 @@ uint64_t get_ipc_buffer_total_bytes(
 
     uint64_t offset = workspace_bytes;
 
-    // Registered input area (P2P — written by remote ranks via sym.map)
+    // All remote reads of source-owned inputs finish before the second
+    // rank barrier. This keeps the Python input views stable across replays.
     Buffer input_token_buffer(fp8_token_layout, 1, num_max_tokens_per_rank, nullptr);
     offset += input_token_buffer.get_num_bytes();
     Buffer input_sf_buffer(fp8_sf_layout, 1, num_max_tokens_per_rank, nullptr);
@@ -128,9 +129,9 @@ uint64_t get_ipc_buffer_total_bytes(
     Buffer input_topk_weights_buffer(input_topk_weights_layout, 1, num_max_tokens_per_rank, nullptr);
     offset += input_topk_weights_buffer.get_num_bytes();
 
-    // Combine area (P2P — read by remote ranks via sym.map)
+    // The two peer-written Combine slots share one input and local GEMM pool.
     Buffer combine_token_buffer(bf16_token_layout, num_topk, num_max_tokens_per_rank, nullptr);
-    offset += combine_token_buffer.get_num_bytes();
+    offset += 2 * combine_token_buffer.get_num_bytes();
 
     return align_u64(offset, 16);
 }
@@ -266,7 +267,8 @@ BufferSlices slice_sym_buffers(uint8_t* ipc_workspace_base,
                                const uint32_t num_max_tokens_per_rank,
                                const uint32_t num_topk,
                                const uint32_t hidden,
-                               const uint32_t intermediate_hidden) {
+                               const uint32_t intermediate_hidden,
+                               const uint32_t slot = 0) {
     HCUMegaMoeWorkspace workspace(ipc_workspace_base, num_ranks, num_experts,
                                    num_max_tokens_per_rank, num_topk);
 
@@ -297,6 +299,7 @@ BufferSlices slice_sym_buffers(uint8_t* ipc_workspace_base,
 
     // Combine area (P2P — placed right after input area in IPC buffer)
     Buffer combine_token_buffer(bf16_token_layout, num_topk, num_max_tokens_per_rank, ipc_ptr);
+    combine_token_buffer.base += slot * combine_token_buffer.get_num_bytes();
 
     // --- Local (non-P2P) region: slice from local_base ---
     uint8_t* lcl_ptr = local_base;
