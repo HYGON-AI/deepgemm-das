@@ -2177,6 +2177,9 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                 const int m_loop = mh * kMHalf + m_loc;
                 if (empty_subtile(m_loop)) break;
                 const float row_scale = row_scale_cache[m_loc];
+                constexpr bool kDualPair = !kIsInt8 && !kS64HT && N == 4096 && K == 6144 &&
+                    BLOCK_M == 128 && BLOCK_N == 768 && NUM_WARPS == 12 &&
+                    kPairA128 && kAdjacentGateUp && kEpilogueMRounds == 1;
                 float g4[kMmacVgprs], u4[kMmacVgprs];
                 if constexpr (!kIsInt8 && BLOCK_N == 768 && NUM_WARPS == 12) {
                     using FloatPair = vec<float, 2>;
@@ -2187,12 +2190,20 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                         FloatPair v1{acc[m_loop][2 * p + 1][i], acc[m_loop][2 * p + 1][i + 1]};
                         const FloatPair c0_pair{c0[i], c0[i + 1]};
                         const FloatPair c1_pair{c1[i], c1[i + 1]};
-                        asm("v_pk_mul_f32 %0, %0, %2\n\t"
-                            "v_pk_mul_f32 %1, %1, %2\n\t"
-                            "v_pk_mul_f32 %0, %0, %3\n\t"
-                            "v_pk_mul_f32 %1, %1, %4"
-                            : "+&v"(v0), "+&v"(v1)
-                            : "v"(row_pair), "v"(c0_pair), "v"(c1_pair));
+                        if constexpr (kDualPair) {
+                            // Consume both accumulators before the fast/slow split.
+                            asm("v_pk_mul_f32 %0, %0, %2\n\t"
+                                "v_pk_mul_f32 %1, %1, %2\n\t"
+                                "v_pk_mul_f32 %0, %0, %3"
+                                : "+&v"(v0), "+&v"(v1) : "v"(row_pair), "v"(c0_pair));
+                        } else {
+                            asm("v_pk_mul_f32 %0, %0, %2\n\t"
+                                "v_pk_mul_f32 %1, %1, %2\n\t"
+                                "v_pk_mul_f32 %0, %0, %3\n\t"
+                                "v_pk_mul_f32 %1, %1, %4"
+                                : "+&v"(v0), "+&v"(v1)
+                                : "v"(row_pair), "v"(c0_pair), "v"(c1_pair));
+                        }
                         #pragma unroll
                         for (int lane_col = 0; lane_col < 2; ++lane_col) {
                             float g = v0[lane_col];
@@ -2204,7 +2215,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                                 u = lane_group < 2 ? receive : u;
                             }
                             g4[i + lane_col] = fminf(g, activation_clamp);
-                            u4[i + lane_col] = fminf(fmaxf(u, -activation_clamp), activation_clamp);
+                            u4[i + lane_col] = kDualPair ? u : fminf(fmaxf(u, -activation_clamp), activation_clamp);
                         }
                     }
                 } else {
@@ -2230,13 +2241,83 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                 float s4[kMmacVgprs];
                 if (__builtin_expect(fast_math_u, 1)) {
                     asm volatile("");
-                    #pragma unroll
-                    for (int i = 0; i < kMmacVgprs; ++i) {
-                        const float denom = 1.0f + __expf(-g4[i]);
-                        s4[i] = (g4[i] * __frcp_rn(denom)) * u4[i];
+                    if constexpr (kDualPair) {
+                        using FloatPair = vec<float, 2>;
+                        constexpr int kPairs = 2;
+                        FloatPair g[kPairs], u[kPairs], x[kPairs];
+                        const FloatPair neg_log2e{-1.4426950408889634f, -1.4426950408889634f};
+                        const FloatPair ones{1.0f, 1.0f};
+                        auto mul = [](FloatPair a, FloatPair b) __attribute__((always_inline)) {
+                            asm volatile("v_pk_mul_f32 %0, %0, %1" : "+&v"(a) : "v"(b));
+                            return a;
+                        };
+                        #pragma unroll
+                        for (int j = 0; j < kPairs; ++j) {
+                            const int i = 2 * j;
+                            g[j] = FloatPair{g4[i], g4[i + 1]};
+                            u[j] = FloatPair{u4[i], u4[i + 1]};
+                            asm volatile("v_pk_mul_f32 %0, %1, %2"
+                                         : "=v"(x[j]) : "v"(g[j]), "v"(neg_log2e));
+                        }
+                        #pragma unroll
+                        for (int j = 0; j < kPairs; ++j) {
+                            #pragma unroll
+                            for (int e = 0; e < 2; ++e) {
+                                float v = x[j][e];
+                                asm volatile("v_exp_f32 %0, %0" : "+v"(v));
+                                x[j][e] = v;
+                            }
+                            u[j] = mul(u[j], FloatPair{c1[2 * j], c1[2 * j + 1]});
+                        }
+                        #pragma unroll
+                        for (int j = 0; j < kPairs; ++j) {
+                            asm volatile("v_pk_add_f32 %0, %0, %1" : "+&v"(x[j]) : "v"(ones));
+                            #pragma unroll
+                            for (int e = 0; e < 2; ++e) {
+                                float v = u[j][e];
+                                asm volatile("v_med3_f32 %0, %0, -%1, %1"
+                                             : "+v"(v) : "v"(activation_clamp));
+                                u[j][e] = v;
+                            }
+                        }
+                        #pragma unroll
+                        for (int j = 0; j < kPairs; ++j) {
+                            #pragma unroll
+                            for (int e = 0; e < 2; ++e) {
+                                float v = x[j][e];
+                                asm volatile("v_rcp_f32 %0, %0" : "+v"(v));
+                                x[j][e] = v;
+                            }
+                            u[j] = mul(u[j], g[j]);
+                        }
+                        #pragma unroll
+                        for (int j = 0; j < kPairs; ++j) {
+                            u[j] = mul(u[j], x[j]);
+                            #pragma unroll
+                            for (int e = 0; e < 2; ++e)
+                                s4[2 * j + e] = u[j][e];
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int i = 0; i < kMmacVgprs; ++i) {
+                            const float denom = 1.0f + __expf(-g4[i]);
+                            s4[i] = (g4[i] * __frcp_rn(denom)) * u4[i];
+                        }
                     }
                 } else {
                     asm volatile("");
+                    if constexpr (kDualPair) {
+                        using FloatPair = vec<float, 2>;
+                        #pragma unroll
+                        for (int i = 0; i < 4; i += 2) {
+                            FloatPair u{u4[i], u4[i + 1]};
+                            const FloatPair col{c1[i], c1[i + 1]};
+                            asm("v_pk_mul_f32 %0, %0, %1" : "+&v"(u) : "v"(col));
+                            #pragma unroll
+                            for (int e = 0; e < 2; ++e)
+                                u4[i + e] = fminf(fmaxf(u[e], -activation_clamp), activation_clamp);
+                        }
+                    }
                     #pragma unroll
                     for (int i = 0; i < kMmacVgprs; ++i) {
                         const float denom = 1.0f + expf(-g4[i]);
