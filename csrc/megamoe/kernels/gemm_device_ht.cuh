@@ -3550,8 +3550,12 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         constexpr int kBandSubtiles = kLargeBand ? 4 : CombineLayout::kBandRows / kMmacRows;
         constexpr int kBandRows = kBandSubtiles * kMmacRows;
         constexpr int kNumBands = (kMSubtiles + kBandSubtiles - 1) / kBandSubtiles;
-        // S64 streams each MMAC lane directly. Only the per-row scales need staging.
-        constexpr bool kDirectInt8Return = kS64HT && kBand64;
+        // HY4 also streams short M tiles, independently of the paired K loop.
+        constexpr bool kHy4Direct = kHy4Tail && kInterleavedReturnTileN == 768;
+        static_assert(!kHy4Direct || (BLOCK_N == 768 && NUM_WARPS == 12 &&
+                      kPackedScale && !kFp8Return && !kFixedScale && !kFullRowMode));
+        constexpr bool kDirectInt8Return = (kS64HT && kBand64) || kHy4Direct;
+        constexpr int kDirectScaleStride = kHy4Direct ? NUM_WARPS : 16;
         // A short tile may have more than one incomplete M16 panel.
         constexpr bool kOnlyLastPartial = kS64HT && kMSubtiles >= 3;
         constexpr int kBandStrideI8 = kLargeBand ? BLOCK_N : CombineLayout::kBandStride;
@@ -3588,7 +3592,8 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         constexpr bool kInterleavedReturnScales = kInterleavedReturnTileN > 0;
         // For groupwise Step5 the 512/1024-column GEMM tiles can straddle
         // a 768-column wire tile. Locate each 16-byte store independently.
-        constexpr bool kGroupwisePacked = kInterleavedReturnScales && !kFullRowMode && !kFixedScale;
+        constexpr bool kGroupwisePacked = kInterleavedReturnScales && !kFullRowMode &&
+            !kFixedScale && !kHy4Direct;
         static_assert(!kGroupwisePacked || (N == 4096 && K == 1536 && !kIsInt8 && !kPackedScale &&
                       (BLOCK_N == 512 || BLOCK_N == 1024) && !kFp8Return && !kBand64));
         constexpr bool kCrossTile = kGroupwisePacked ||
@@ -3666,7 +3671,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
             }
             const int band_row_base = b * kBandRows;
             if constexpr ((!kFp8Return || DG_MEGA_QUANT_NOCLAMP) &&
-                          kBand64 && (kS64HT || kMSubtiles % kBandSubtiles == 0) &&
+                          (kDirectInt8Return || (kBand64 && kMSubtiles % kBandSubtiles == 0)) &&
                           kPackedScale && !kFixedUnitReturn) {
                 // Make the two row reductions and reciprocals independent,
                 // then consume each set of scaled registers in the pack loop.
@@ -3720,7 +3725,10 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                         if ((lane_id & 16) == 0) {
                             const int row = (sub + owned) * kMmacRows + lane_row;
                             if constexpr (kDirectInt8Return) {
-                                return_scale_lds[(band_row_base + row) * 16 + warp_id] = peak * row_scale;
+                                // Only S64 pre-divides the input scale. HY4 folds the
+                                // sign into owned_inv and transmits a positive scale.
+                                return_scale_lds[(band_row_base + row) * kDirectScaleStride + warp_id] =
+                                    kHy4Direct ? peak * fabsf(row_scale) * (1.0f / qmax) : peak * row_scale;
                             } else {
                                 scale_lds[row * kScaleStride + warp_id] = peak * fabsf(row_scale) * (1.0f / qmax);
                             }
@@ -3957,7 +3965,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                     epi_barrier();
                     if (row < valid_rows) {
                         const auto scales = *reinterpret_cast<const vec4i*>(
-                            return_scale_lds + row * 16 + vec * 4);
+                            return_scale_lds + row * kDirectScaleStride + vec * 4);
                         asm volatile("global_store_dwordx4 %0, %1, off slc"
                                      :: "v"(dst), "v"(scales) : "memory");
                     }

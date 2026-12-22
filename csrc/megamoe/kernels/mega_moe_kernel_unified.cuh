@@ -95,7 +95,7 @@ constexpr uint32_t kSplitAfterCleanupBarrierTag  = 3;
 
 constexpr bool supports_ht_packed_return(uint32_t hidden, uint32_t intermediate_hidden) {
     return hidden >= 1024 && hidden <= 8192 && hidden % 1024 == 0 &&
-        intermediate_hidden % 384 == 0;
+        (intermediate_hidden % 384 == 0 || (hidden == 6144 && intermediate_hidden == 2048));
 }
 
 // The row staging buffer aliases HT L2 scratch. Enable it only where
@@ -117,19 +117,20 @@ constexpr bool unified_ht_row_scale_geometry(
 using megamoe_vec4i_t = __attribute__((__vector_size__(16))) int32_t;
 
 // The symmetric allocation holds a BF16 row for each (token, route).
-// V4.1 packs those slots token-major, with a scale line after each N tile.
+// MMAC-ordered rows are token-major, with a scale line after each N tile.
 // A rank can use a different GEMM family than its peers, so the addressing
 // depends only on the shared return format, never on the local tile shape.
-constexpr uint32_t kV41PackedRowBytes = 5120 +
-    ((5120 + kReturnTileColumns - 1) / kReturnTileColumns) * kReturnScaleStride;
-static_assert(kV41PackedRowBytes + kReturnScaleStride - 1 <= 5120 * sizeof(hip_bfloat16));
+__host__ __device__ constexpr uint32_t packed_row_bytes(uint32_t hidden) {
+    return hidden + ((hidden + kReturnTileColumns - 1) / kReturnTileColumns) * kReturnScaleStride;
+}
+static_assert(packed_row_bytes(5120) == 5568 && packed_row_bytes(6144) == 6656);
 
 template <bool MmacOrder>
 static __device__ __forceinline__ void* combine_slot(
-    const Buffer& buffer, uint32_t token, uint32_t route) {
+    const Buffer& buffer, uint32_t token, uint32_t route, uint32_t hidden) {
     if constexpr (MmacOrder) {
         const uint64_t slot = static_cast<uint64_t>(token) * buffer.num_ranks + route;
-        return buffer.base + slot * kV41PackedRowBytes;
+        return buffer.base + slot * packed_row_bytes(hidden);
     }
     return buffer.get_data_buffer(token, route);
 }
@@ -274,7 +275,7 @@ static __device__ __forceinline__ void combine_ll_l2_returns(
         for (uint32_t k = 0; k < kTopk; ++k) {
             if (indices[k] >= 0) {
                 bases[k] = align_u64(reinterpret_cast<uint64_t>(
-                    combine_slot<MmacOrder>(slices->combine_token_buffer, token, k)), kReturnScaleStride);
+                    combine_slot<MmacOrder>(slices->combine_token_buffer, token, k, kHidden)), kReturnScaleStride);
                 weights[k] = topk_weights[k];
                 if (lane < kGroups) {
                     const uint32_t group = wave_column / 64 + lane;
@@ -352,7 +353,7 @@ static __device__ __forceinline__ void combine_staged_l2_returns(
             for (uint32_t k = 0; k < topk; ++k) {
                 if (indices[k] < 0) continue;
                 const uint64_t base =
-                    reinterpret_cast<uint64_t>(combine_slot<MmacOrder>(slices->combine_token_buffer, token, k));
+                    reinterpret_cast<uint64_t>(combine_slot<MmacOrder>(slices->combine_token_buffer, token, k, hidden));
                 const auto* slot = reinterpret_cast<const uint8_t*>(align_u64(base, kReturnScaleStride));
                 float scale = 0.0f;
                 const uint32_t first_lane = lane & ~(64 / kVectorColumns - 1);
@@ -459,7 +460,7 @@ static __device__ __forceinline__ void combine_s64_l2_returns(
 
         #pragma unroll
         for (uint32_t k = 0; k < kTopk; ++k) {
-            slot[k] = base + (static_cast<uint64_t>(token) * kTopk + k) * kV41PackedRowBytes;
+            slot[k] = base + (static_cast<uint64_t>(token) * kTopk + k) * packed_row_bytes(5120);
             asm volatile("global_load_dword %0, %1, %2"
                          : "=v"(scales[k]) : "v"(scale_offset), "s"(slot[k]) : "memory");
         }
@@ -1029,6 +1030,9 @@ void mega_moe_fp8_kernel_unified(
         (kL2ScaleTableFloats > kMathAmaxFloats)
             ? (kL2ScaleTableFloats * 2) : (kMathAmaxFloats * 2);
     constexpr uint32_t kSiluResultElems =
+        // Keep the seven input slots live until every wave has consumed
+        // s_last. Each of the twelve waves then owns one output scale.
+        kHy4W12 ? 2u * (kL2ScaleTableFloats + BLOCK_M * kNumMathWarpsL2) :
         kLLGemm ? 16u :
         (BLOCK_M >= 256) ? 16u :
         ((kSiluNeededElems > 2 * kIntermediateHidden)
@@ -1083,7 +1087,8 @@ void mega_moe_fp8_kernel_unified(
         kUniformReturnShape && DG_MEGAMOE_DBUG == 0 && BLOCK_M == 128 &&
         BLOCK_K == 64 && !kUseL2W12X && BLOCK_N == kNumMathWarpsL2 * 64 &&
         (BLOCK_N == 512 || BLOCK_N == 1024);
-    constexpr bool kStagedReturn = kUniformReturnShape && !kWideRowScale && !kStep5PackedScatter;
+    constexpr bool kStagedReturn = kUniformReturnShape && !kWideRowScale &&
+        !kStep5PackedScatter && !kHy4W12;
     constexpr bool kLLPacked = kStagedReturn && kLLGemm && BLOCK_N == kLLPackedTileColumns;
     constexpr bool kHTDirectPacked = kStagedReturn && !kLLGemm && !kUseL2W12X &&
         BLOCK_M != 256 && BLOCK_N == kNumMathWarpsL2 * 64;
@@ -1110,12 +1115,12 @@ void mega_moe_fp8_kernel_unified(
     // Leave space in the BF16-sized slot for base alignment and one 64 B
     // scale line per tile. Both payload and sideband start on a 64 B boundary.
     constexpr bool kInterleavedReturnScales =
-        (kStep5PackedScatter || (kWideRowScale && kL2ShortRows &&
+        (kHy4W12 || kStep5PackedScatter || (kWideRowScale && kL2ShortRows &&
          kL2WideN == kReturnTileColumns && (!kL2HasTail || kL2TailN == 512))) &&
         (kReturnScaleStride - 1 + kHidden +
          ((kHidden + kReturnTileColumns - 1) / kReturnTileColumns) * kReturnScaleStride <= 2 * kHidden);
-    static_assert(!kHy4W12 || (kUseInt8Combine && !kInterleavedReturnScales),
-                  "HY4 uses the existing group-64 INT8 payload with a trailing scale array");
+    static_assert(!kHy4W12 || (kUseInt8Combine && kInterleavedReturnScales &&
+                  kMmacReturnOrder && kL2PairA128 && kNumMathWarpsL2 == 12 && !kL2HasTail));
     static_assert(!(kWideRowScale || kStep5PackedScatter) ||
                   (kUseInt8Combine && kInterleavedReturnScales));
     static_assert(!kStaticFastMath || kFullRowScale);
@@ -1129,7 +1134,7 @@ void mega_moe_fp8_kernel_unified(
     auto output_slot = [&](uint32_t token, uint32_t route) {
         if constexpr (kMmacReturnOrder) {
             if (combine_return != HTCombineReturn::Bf16)
-                return combine_slot<true>(slices.combine_token_buffer, token, route);
+                return combine_slot<true>(slices.combine_token_buffer, token, route, kHidden);
         }
         return slices.combine_token_buffer.get_data_buffer(token, route);
     };
@@ -2490,7 +2495,7 @@ void mega_moe_fp8_kernel_unified(
                         for (uint32_t row = thread_idx; row < valid_m; row += kNumThreads) {
                             const auto& meta = *workspace.get_token_src_metadata_ptr(m_idx + row);
                             void* dst = combine_slot<kMmacReturnOrder>(
-                                slices.combine_token_buffer, meta.token_idx, meta.topk_idx);
+                                slices.combine_token_buffer, meta.token_idx, meta.topk_idx, kHidden);
                             *get_cached_return_address(m_idx + row) =
                                 return_row_base(sym_map_dst(dst, meta.rank_idx));
                         }
@@ -2990,7 +2995,7 @@ void mega_moe_fp8_kernel_unified(
                                     math_warp_offset, L2_SHAPE_N, smem_l2_scale, a_lds_ht,
                                     &smem_bar_count, &smem_bar_sense, static_cast<int32_t>(n_col_base),
                                     smem_dst_row_ptr, dst_ptr_lds,
-                                    kWideDynamicReturn ? smem_l2_scale +
+                                    (kWideDynamicReturn || kHy4W12) ? smem_l2_scale +
                                         (kS64HT ? BLOCK_M : kL2ScaleTableFloats) : nullptr,
                                     combine_return, 0.0f, workspace.get_l2_tile_cursor_ptr(), &smem_tile_id);
                             };
@@ -3005,10 +3010,10 @@ void mega_moe_fp8_kernel_unified(
                                     compute_short_l2(std::integral_constant<int, 112>{}, n_tag, waves_tag);
                                 else compute_short_l2(std::integral_constant<int, 128>{}, n_tag, waves_tag);
                             };
-                            if (l2_wide_tile)
+                            if (l2_wide_tile || !kL2HasTail)
                                 dispatch_short_l2(std::integral_constant<int, 768>{},
                                                   std::integral_constant<int, 12>{});
-                            else
+                            else if constexpr (kL2HasTail)
                                 dispatch_short_l2(std::integral_constant<int, 512>{},
                                                   std::integral_constant<int, 8>{});
                         } else if (l2_wide_tile || !kL2HasTail) {
