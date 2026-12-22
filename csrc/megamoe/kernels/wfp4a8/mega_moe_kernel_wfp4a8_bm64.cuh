@@ -39,12 +39,33 @@ __device__ __forceinline__ void prof_snop_run() {
     }
 }
 
-// One CTA per launch. Only peer-written indices and Combine rows rotate.
+// CTA 0 prepares control state. FP8 return adds one CTA per local expert.
+// Only peer-written indices and Combine rows rotate.
 // Input and send_count are read before L2 completion on every peer, so the
 // second rank barrier protects their reuse on the next ordered invocation.
+template <bool Fp8Return>
 __global__ void wfp4a8_prepare_kernel(uint8_t* sym, uint8_t* local_control,
                                      uint32_t ranks, uint32_t experts, uint32_t capacity,
-                                     uint32_t topk, bool use_cached) {
+                                     uint32_t topk, bool use_cached, const float* l2sf, float* peak) {
+    if (Fp8Return && blockIdx.x) {
+        // One extra CTA per local expert. FP4 magnitudes are at most
+        // six. Use 1552 instead of 6 * 256 to allow for FP32 rounding.
+        const uint32_t expert = blockIdx.x - 1;
+        const uint32_t lane = threadIdx.x;
+        float high = 0.f;
+        #pragma unroll
+        for (int col = 0; col < 5120; col += 256)
+            high = fmaxf(high, fabsf(l2sf[expert * 5120 + col + lane]));
+        #pragma unroll
+        for (int i = 32; i; i /= 2)
+            high = fmaxf(high, __shfl_xor(high, i));
+        __shared__ float vals[4];
+        if ((lane & 63u) == 0) vals[lane >> 6] = high;
+        __syncthreads();
+        if (lane == 0) peak[expert] = fmaxf(1.e-24f,
+            fmaxf(fmaxf(vals[0], vals[1]), fmaxf(vals[2], vals[3])) * 1552.f);
+        return;
+    }
     const uint32_t tid = threadIdx.x;
     auto* base = get_workspace_base(sym, ranks);
     auto* mailbox = reinterpret_cast<Wfp4a8Mailbox*>(base);
@@ -81,11 +102,19 @@ __global__ void wfp4a8_prepare_kernel(uint8_t* sym, uint8_t* local_control,
 
 static inline void launch_wfp4a8_prepare(
     uint8_t* sym, uint8_t* local, int ranks, int experts, int capacity,
-    int topk, int hidden, int ih, bool cached, hipStream_t stream) {
+    int topk, int hidden, int ih, bool cached, hipStream_t stream, const float* l2sf) {
     const auto bytes = get_local_buffer_total_bytes(ranks, experts, capacity, topk, hidden, ih);
     HCUMegaMoeWorkspace ws(nullptr, ranks, experts, capacity, topk);
     auto* control = local + (bytes - W4A8LocalControl::num_bytes(ws.num_max_pool_blocks));
-    wfp4a8_prepare_kernel<<<1, 256, 0, stream>>>(sym, control, ranks, experts, capacity, topk, cached);
+    if (!l2sf) {
+        wfp4a8_prepare_kernel<false><<<1, 256, 0, stream>>>(
+            sym, control, ranks, experts, capacity, topk, cached, nullptr, nullptr);
+        return;
+    }
+    const auto slices = slice_sym_buffers(get_workspace_base(sym, ranks), local, ranks, experts, capacity, topk, hidden, ih);
+    // Fused W8 does not use the materialized BF16 L1 tensor.
+    auto* peak = reinterpret_cast<float*>(slices.l1_output_buffer.base);
+    wfp4a8_prepare_kernel<true><<<49, 256, 0, stream>>>(sym, control, ranks, experts, capacity, topk, cached, l2sf, peak);
 }
 
 // Absolute clock64 stamps taken on thread 0 of each block. Subtract on the
@@ -121,7 +150,7 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           uint32_t kSpinTrap = 0,
           uint32_t kL1NGroup = 1, bool kWatchdog = true,
           bool kFastFp4Activation = false, bool kBf8Weights = false,
-          uint32_t kCapacityBucket = 0>
+          uint32_t kCapacityBucket = 0, bool kFp8Return = false>
 __global__ __launch_bounds__(kNumTotalWarps * kWarpSize, kNumTotalWarps == 8 ? 4 : 1)
 void mega_moe_wfp4a8_kernel_bm64(
     hip_bfloat16* y,
@@ -143,7 +172,7 @@ void mega_moe_wfp4a8_kernel_bm64(
     int prepull_experts,   // E: experts pulled by all CTAs before the split
     int pull_ctas,        // P: CTAs that keep pulling after the split
     uint32_t num_dispatch_ctas,
-    bool use_cached_local_control)
+    bool use_cached_local_control, bool matrix_input)
 {
     // =====================================================================
     // Constants & identification
@@ -344,6 +373,7 @@ void mega_moe_wfp4a8_kernel_bm64(
     constexpr uint32_t kPairedMBlocks = !kPairM ? 0 : (kUseM80 ? 1 : 2);
     // The large EP8 paths keep the optional ninth M16 in both A banks.
     constexpr bool kPrefill = kPairM && wfp4a8::w8::kPrefill<kCapacityBucket>;
+    static_assert(!kFp8Return || ((kPrefill || kUseM80) && kHidden == 5120 && kNumTopk == 6));
     constexpr bool kFoldMask = kPrefill && !kWatchdog && kSpinTrap == 0 &&
         wfp4a8::w8::kMatrixLayout<kCapacityBucket,false> &&
         wfp4a8::w8::kMatrixLayout<kCapacityBucket,true>;
@@ -401,6 +431,8 @@ void mega_moe_wfp4a8_kernel_bm64(
     // D is the number of virtual shards. No shard belongs to an unscheduled
     // CTA. The first logical CTA can finish dispatch and both rank barriers.
     // =====================================================================
+    constexpr uint32_t kWireRowBytes = (kHidden + sizeof(float) + 63u) & ~63u;
+    static_assert(!kFp8Return || kWireRowBytes <= kHidden * sizeof(hip_bfloat16));
     if (logical_id < num_dispatch_ctas) {
         __shared__ uint32_t shard;
         uint32_t done = 0;
@@ -415,23 +447,44 @@ void mega_moe_wfp4a8_kernel_bm64(
                 smem_expert_count[i] = 0;
             __syncthreads();
 
-            auto read_topk_idx = [&](auto process) {
+            auto read_topk_idx = [&]<bool ClearEmpty>(auto process) {
                 #pragma unroll
                 for (uint32_t i = (dispatch_sm_idx * kNumTotalWarps + warp_idx) * kNumTokensPerWarp;
                      i < static_cast<uint32_t>(num_tokens);
                      i += num_dispatch_ctas * kNumTotalWarps * kNumTokensPerWarp) {
+                    bool empty = false;
                     int expert_idx = -1;
                     if (i + (lane / kNumTopk) < static_cast<uint32_t>(num_tokens) && lane < kNumActivateLanes) {
                         expert_idx = static_cast<int>(
                             *(slices.input_topk_idx_buffer.get_data_buffer<int64_t>(i) + lane));
                         if (expert_idx >= 0)
                             process(i * kNumTopk + lane, expert_idx);
+                        else
+                            empty = true;
+                    }
+                    if constexpr (ClearEmpty && kFp8Return) {
+                        // Negative routes have no remote producer. Clear only
+                        // those local slots before dispatch_done is published.
+                        // Zero the FP8 data too, as stale bytes may encode NaN.
+                        uint64_t mask = __ballot(empty);
+                        while (mask) {
+                            const uint32_t bit = __ffsll(static_cast<unsigned long long>(mask)) - 1;
+                            const uint64_t slot = uint64_t(i) * kNumTopk + bit;
+                            using Word = vec<uint32_t, 4>;
+                            static_assert(kWireRowBytes % sizeof(Word) == 0);
+                            auto* row = reinterpret_cast<Word*>(
+                                slices.combine_token_buffer.base + slot * kWireRowBytes);
+                            #pragma unroll
+                            for (uint32_t j = lane; j < kWireRowBytes / sizeof(Word); j += kWarpSizeLocal)
+                                row[j] = Word{0u, 0u, 0u, 0u};
+                            mask &= mask - 1;
+                        }
                     }
                 }
             };
 
             // ① Count tokens per expert
-            read_topk_idx([&](uint32_t token_topk_idx, int expert_idx) {
+            read_topk_idx.template operator()<false>([&](uint32_t token_topk_idx, int expert_idx) {
                 __hip_atomic_fetch_add(smem_expert_count + expert_idx, 1u,
                                        __ATOMIC_RELAXED, __memory_scope_work_group);
             });
@@ -447,7 +500,7 @@ void mega_moe_wfp4a8_kernel_bm64(
             __syncthreads();
 
             // ③ Write source token-topk indices to remote ranks
-            read_topk_idx([&](uint32_t token_topk_idx, int expert_idx) {
+            read_topk_idx.template operator()<true>([&](uint32_t token_topk_idx, int expert_idx) {
                 const auto dst_rank_idx = expert_idx / num_experts_per_rank;
                 const auto dst_local_expert_idx = expert_idx % num_experts_per_rank;
                 const auto dst_slot = __hip_atomic_fetch_add(smem_expert_count + expert_idx, 1u,
@@ -646,19 +699,22 @@ void mega_moe_wfp4a8_kernel_bm64(
         };
         auto store_pending = [&]() {
             if (!has_pending) return;
-            if (matrix_pull && pending_matrix) {
-                // Preserve the K64 group and the order of all Packed8 weights.
-                // The matrix read takes K8 fragments g and g+4 for each lane.
+            // M80 uses linear input. Other prefill buckets consume K8 except
+            // on short tails. Generic weight/activation paths also need linear
+            // columns when preprocessing has already produced K8 order.
+            const bool source_matrix = kFp8Return ? matrix_pull : (kHidden == 5120 && matrix_input);
+            if (pending_matrix != source_matrix) {
                 using pair_t = __attribute__((__vector_size__(8))) int32_t;
                 auto* row = reinterpret_cast<pair_t*>(
                     slices.l1_token_buffer.get_data_buffer<uint8_t>(pend_pool_token));
                 #pragma unroll
                 for (uint32_t k = 0; k < kPullIters; ++k) {
                     const uint32_t j = lane + k * kWarpSizeLocal;
-                    const uint32_t dst = (j / 4) * 8 + (j & 3);
+                    const uint32_t dst = (j / 4) * 8 +
+                        (source_matrix ? (((j & 1) << 2) + ((j & 2) >> 1)) : (j & 3));
                     const auto v = pend_buf[k];
                     __builtin_nontemporal_store(pair_t{v[0], v[1]}, row + dst);
-                    __builtin_nontemporal_store(pair_t{v[2], v[3]}, row + dst + 4);
+                    __builtin_nontemporal_store(pair_t{v[2], v[3]}, row + dst + (source_matrix ? 2 : 4));
                 }
             } else {
                 #pragma unroll
@@ -1058,7 +1114,7 @@ void mega_moe_wfp4a8_kernel_bm64(
             // asm volatile("s_setprio 3");
 
             if constexpr (kPairM) {
-                wfp4a8::w8::l1<kFastFp4Activation, kCapacityBucket>(
+                wfp4a8::w8::l1<kFastFp4Activation, kCapacityBucket, kFp8Return>(
                     reinterpret_cast<const int8_t*>(matrixA), reinterpret_cast<const int8_t*>(matrixB),
                     matrixA_scale, matrixB_scale, valid_m, y_i8, y_sf, n_blk, smem_w4a8_a_lds,
                     activation_clamp, fast_math);
@@ -1159,7 +1215,10 @@ void mega_moe_wfp4a8_kernel_bm64(
             }
             // Finish the claimed tile before switching queues. All waves
             // read the same ticket before the next claim can overwrite it.
-            const bool enter_l2 = allow_early_l2 && smem_l1_ticket >= smem_l1_total / 2u;
+            const bool enter_l2 = allow_early_l2 &&
+                (kFp8Return && kPrefill
+                    ? smem_l1_ticket * 100u >= smem_l1_total * 65u
+                    : smem_l1_ticket >= smem_l1_total / 2u);
             __syncthreads();
             if (enter_l2) break;
         }
@@ -1178,12 +1237,42 @@ void mega_moe_wfp4a8_kernel_bm64(
     constexpr uint32_t kCombineBatch = 8;
     static_assert(!kOverlap || (kPairM && kHidden == 5120 && BLOCK_N == 512));
 
+    // One FP8 byte per column and a single FP32 restore factor at
+    // byte 5120. Keep all rows aligned to 64 B in the existing IPC buffer.
+    constexpr uint32_t kPitch = kFp8Return ? BLOCK_N : BLOCK_N * 2u;
+    auto wire_buffer = [&](uint32_t tok, uint32_t kidx, uint32_t j) -> uint8_t* {
+        auto& buf = slices.combine_token_buffer;
+        if constexpr (!kFp8Return)
+            return static_cast<uint8_t*>(buf.get_data_buffer(tok, kidx)) + j * kPitch;
+        return buf.base + (uint64_t(tok) * kNumTopk + kidx) * kWireRowBytes + j * kPitch;
+    };
+    auto combine_weight = [&](uint32_t token, uint32_t k) {
+        if constexpr (kFp8Return)
+            return *reinterpret_cast<const float*>(wire_buffer(token, k, 0) + kHidden);
+        return slices.input_topk_weights_buffer.get_data_buffer<float>(token)[k];
+    };
+
     auto combine_panel = [&](uint32_t token, const float* weights, int4* dst, uint32_t j) {
         constexpr uint32_t kValues = sizeof(int4) / sizeof(hip_bfloat16);
         const uint32_t offset = j * kWarpSizeLocal + lane;
         float acc[kValues] = {};
         #pragma unroll
         for (uint32_t k = 0; k < kNumTopk; ++k) {
+            if constexpr (kFp8Return) {
+                const auto* row = wire_buffer(token, k, j);
+                const auto packed = reinterpret_cast<const uint2*>(row)[lane];
+                const float mult = weights[k];
+                #pragma unroll
+                for (int i=0; i<2; ++i) {
+                    const uint32_t word = i ? packed.y : packed.x;
+                    auto a = __builtin_hcu_cvt_pk_f32_fp8(word,0);
+                    auto b = __builtin_hcu_cvt_pk_f32_fp8(word,1);
+                    acc[i*2]   += mult*a[0];
+                    acc[i*2+1] += mult*a[1];
+                    acc[i*2+4] += mult*b[0];
+                    acc[i*2+5] += mult*b[1];
+                }
+            } else {
             const auto* src = reinterpret_cast<const int4*>(
                 slices.combine_token_buffer.get_data_buffer(token, k));
             int4 val = src[offset];
@@ -1191,13 +1280,19 @@ void mega_moe_wfp4a8_kernel_bm64(
             #pragma unroll
             for (uint32_t i = 0; i < kValues; ++i)
                 acc[i] += weights[k] * static_cast<float>(values[i]);
+            }
         }
         int4 out;
         auto* values = reinterpret_cast<hip_bfloat16*>(&out);
         #pragma unroll
         for (uint32_t i = 0; i < kValues; ++i)
             values[i] = hip_bfloat16(acc[i]);
-        dst[offset] = out;
+        if constexpr (kFp8Return) {
+            const uint32_t pos = j*128u + (lane>>3)*16u + (lane&7u);
+            auto* p = reinterpret_cast<int2*>(dst);
+            p[pos] = make_int2(out.x, out.y);
+            p[pos+8] = make_int2(out.z, out.w);
+        } else dst[offset] = out;
     };
 
     // During L2 each eligible wave consumes at most one batch per back tile.
@@ -1216,7 +1311,7 @@ void mega_moe_wfp4a8_kernel_bm64(
                 float weights[kNumTopk];
                 #pragma unroll
                 for (uint32_t k = 0; k < kNumTopk; ++k)
-                    weights[k] = slices.input_topk_weights_buffer.get_data_buffer<float>(token)[k];
+                    weights[k] = combine_weight(token, k);
                 auto* dst = reinterpret_cast<int4*>(y + token * kHidden);
                 #pragma unroll 1
                 for (uint32_t j = 0; j < kFrontN; ++j)
@@ -1321,11 +1416,9 @@ void mega_moe_wfp4a8_kernel_bm64(
                 asm volatile("" : "+v"(meta_row) :: "memory");
             if (meta_row < valid_m) {
                 const auto& meta = *workspace.get_token_src_metadata_ptr(m_idx + meta_row);
-                uint8_t* dst = static_cast<uint8_t*>(
-                    sym_map(slices.combine_token_buffer.get_data_buffer(meta.token_idx, meta.topk_idx),
-                            meta.rank_idx));
-                smem_l2_desc[meta_row] = reinterpret_cast<uint64_t>(
-                    dst + static_cast<uint64_t>(n_blk) * (BLOCK_N * sizeof(hip_bfloat16)));
+                auto* row = static_cast<uint8_t*>(
+                    sym_map(wire_buffer(meta.token_idx, meta.topk_idx, 0), meta.rank_idx));
+                smem_l2_desc[meta_row] = reinterpret_cast<uint64_t>(row + n_blk * kPitch);
             }
             asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 
@@ -1348,10 +1441,12 @@ void mega_moe_wfp4a8_kernel_bm64(
 
             // KA-W4A8-L1-NGROUP: GROUP_SIZE 必须等于 L1 的量化组宽 kGroupK。
             if constexpr (kPairM) {
-                wfp4a8::w8::l2<kCapacityBucket>(
+                wfp4a8::w8::l2<kCapacityBucket, kFp8Return>(
                     reinterpret_cast<const int8_t*>(matrixA), reinterpret_cast<const int8_t*>(matrixB),
                     matrixA_scale, matrixB_scale, valid_m, smem_w4a8_a_lds, smem_group_scale,
-                    smem_l2_desc);
+                    smem_l2_desc,
+                    reinterpret_cast<const float*>(slices.l1_output_buffer.base) + expert_idx,
+                    n_blk == 0, slices.l1_topk_weights_buffer.get_data_buffer<float>(m_idx));
             } else {
                 gemm_wfp4a8_bm64_groupwise_tile<L2_SHAPE_N, L2_SHAPE_K,
                                                 BLOCK_M, BLOCK_N, BLOCK_K,
@@ -1573,12 +1668,12 @@ void mega_moe_wfp4a8_kernel_bm64(
             float weights[kNumTopk];
             #pragma unroll
             for (uint32_t k = 0; k < kNumTopk; ++k) {
-                weights[k] = slices.input_topk_weights_buffer.get_data_buffer<float>(token_idx)[k];
+                weights[k] = combine_weight(token_idx, k);
             }
 
             auto* dst_base = reinterpret_cast<int4*>(y + token_idx * kHidden);
 
-            if constexpr ((DG_W4A8_RUNTIME_OPT & 64)!=0) {
+            if constexpr (!kFp8Return && (DG_W4A8_RUNTIME_OPT & 64)!=0) {
                 static_assert(kNumUint4PerLane%2==0,"topk2 expects an even chunk count");
                 for (uint32_t j=0;j<kNumUint4PerLane;j+=2) {
                     vec4i rows0[kNumTopk],rows1[kNumTopk];

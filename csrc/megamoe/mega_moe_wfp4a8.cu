@@ -105,10 +105,13 @@ struct Wfp4a8Ep8Plan {
     int pull_ctas;
 };
 
-static constexpr Wfp4a8Ep8Plan wfp4a8_ep8_plan(int num_tokens, int capacity, int num_cus) {
+static constexpr Wfp4a8Ep8Plan wfp4a8_ep8_plan(int num_tokens, int capacity, int num_cus,
+                                                 bool fp8_return = false) {
     // On 72 CUs we tuned exact-size buffers and the 8192-row preallocation.
     const bool tuned_72 = num_cus == 72 && (capacity == num_tokens || capacity == 8192);
     if (num_cus != 64 && !tuned_72) return {};
+    // Only change Pull concurrency for the measured 64-CU FP8 path.
+    const bool compressed = fp8_return && num_cus == 64;
     switch (num_tokens) {
         case 256:
             // With the large buffer W8 uses M144 instead of M80. Only
@@ -118,13 +121,13 @@ static constexpr Wfp4a8Ep8Plan wfp4a8_ep8_plan(int num_tokens, int capacity, int
                 return {4, 8, 2, 24};
             }
             return {8, 4, 6, 6};
-        case 512:  return {8, 8, 2, 18};
-        case 1024: return {8, 13, 1, 18};
-        case 2048: return {8, 26, 1, 20};
+        case 512:  return {8, 8, 2, compressed ? 14 : 18};
+        case 1024: return {8, 13, 1, compressed ? 12 : 18};
+        case 2048: return {8, 26, 1, compressed ? 14 : 20};
         case 4096:
             if (tuned_72 && capacity == 4096) return {8, 24, 1, 22};
-            return {8, 26, 1, 20};
-        case 8192: return {8, 24, 1, 20};
+            return {8, 26, 1, compressed ? 13 : 20};
+        case 8192: return {8, 24, 1, compressed ? 14 : 20};
         default:   return {};
     }
 }
@@ -339,6 +342,28 @@ get_symm_buffer_size_for_wfp4a8_mega_moe(
     return {static_cast<int64_t>(ipc_bytes), static_cast<int64_t>(local_bytes), slice_fn};
 }
 
+// The IPC row stride and input column order must not depend on local rows.
+// A zero bucket keeps the generic layout for manual launches and other models.
+template <bool Fp8Return = true>
+static int wfp4a8_prefill_bucket(int ranks, int experts, int capacity, int topk,
+                                 int hidden, int ih) {
+    if (!Fp8Return || !DG_W4A8_SCHED_OPT || (DG_W4A8_RUNTIME_OPT & 6) ||
+        ranks != 8 || experts != 384 || topk != 6 || hidden != 5120 || ih != 2304 ||
+        !wfp4a8_cached_control_enabled() || wfp4a8_has_launch_override() ||
+        wfp4a8_env_int("W4A8_L1_NGROUP", 1) != 1)
+        return 0;
+    const auto* props = at::cuda::getCurrentDeviceProperties();
+    if (!props) return 0;
+    const int cus = props->multiProcessorCount;
+    if (wfp4a8_ep8_plan(capacity, capacity, cus).waves != 8) return 0;
+    switch (capacity) {
+        case 256: case 512: return 512;    // M80, linear input
+        case 1024: case 2048: return 1024; // K8 input
+        case 4096: case 8192: return 8192; // K8 input and split Combine
+        default: return 0;
+    }
+}
+
 static void mega_moe_preprocess_fp8_launch(
     torch::Tensor x_bf16,
     torch::Tensor topk_idx,
@@ -347,7 +372,8 @@ static void mega_moe_preprocess_fp8_launch(
     torch::Tensor out_scale,
     torch::Tensor out_topk_idx,
     torch::Tensor out_topk_weights,
-    int64_t rows) {
+    int64_t rows, int input_bucket) {
+    const bool matrix_order = input_bucket >= 1024;
     require_wfp4a8_gfx938();
     TORCH_CHECK(x_bf16.dim() == 2, "x_bf16 must be 2D");
     TORCH_CHECK(rows >= 0 && rows <= x_bf16.size(0) && rows <= topk_idx.size(0) &&
@@ -368,7 +394,31 @@ static void mega_moe_preprocess_fp8_launch(
     const bool topk_idx_i64 = (topk_idx.scalar_type() == torch::kInt64);
     const bool topk_weights_bf16 = (topk_weights.scalar_type() == torch::kBFloat16);
 
-    launch_mega_moe_preprocess_fp8(
+    if (input_bucket) {
+        TORCH_CHECK(hidden == 5120 && topk == 6, "WFP4A8 prefill requires H5120 and TopK6");
+        const auto device = x_bf16.device();
+        TORCH_CHECK(x_bf16.is_cuda() && device.index() == c10::cuda::current_device() &&
+                    x_bf16.scalar_type() == torch::kBFloat16 && x_bf16.is_contiguous() &&
+                    (reinterpret_cast<uintptr_t>(x_bf16.data_ptr()) & 7u) == 0 &&
+                    topk_idx.dim() == 2 && topk_weights.dim() == 2 &&
+                    topk_idx.is_contiguous() && topk_weights.is_contiguous() &&
+                    (topk_idx_i64 || topk_idx.scalar_type() == torch::kInt32) &&
+                    (topk_weights_bf16 || topk_weights.scalar_type() == torch::kFloat32) &&
+                    topk_idx.device() == device && topk_weights.device() == device,
+                    "WFP4A8 prefill requires contiguous BF16 inputs and compatible TopK tensors on the current GPU");
+        TORCH_CHECK(out_fp8.device() == device && out_scale.device() == device &&
+                    out_topk_idx.device() == device && out_topk_weights.device() == device &&
+                    out_fp8.dim() == 2 && out_scale.dim() == 1 &&
+                    out_topk_idx.dim() == 2 && out_topk_weights.dim() == 2 &&
+                    out_fp8.is_contiguous() && out_scale.is_contiguous() &&
+                    out_topk_idx.is_contiguous() && out_topk_weights.is_contiguous() &&
+                    out_fp8.element_size() == 1 && out_scale.scalar_type() == torch::kFloat32 &&
+                    out_topk_idx.scalar_type() == torch::kInt64 && out_topk_weights.scalar_type() == torch::kFloat32,
+                    "WFP4A8 prefill requires contiguous buffer slices on the input GPU");
+    }
+    const auto launch = matrix_order ? launch_mega_moe_preprocess_fp8<true>
+                                     : launch_mega_moe_preprocess_fp8<false>;
+    launch(
         x_bf16.data_ptr(),
         topk_idx.data_ptr(),
         topk_weights.data_ptr(),
@@ -400,7 +450,7 @@ static void wfp4a8_mega_moe_launch(
     int num_experts,
     int num_topk,
     float activation_clamp,
-    bool fast_math) {
+    bool fast_math, int input_bucket) {
     require_wfp4a8_gfx938();
     init_dbug_level_from_env();
     TORCH_CHECK(y.is_cuda() && l1_weights.is_cuda() && l2_weights.is_cuda(),
@@ -600,20 +650,32 @@ static void wfp4a8_mega_moe_launch(
     const bool auto_ep4 = can_tune && packed_ep4 && num_cus == 64 &&
         (ep4_small_w8 || (num_tokens >= 128 && num_tokens <= 8192)) &&
         !wfp4a8_has_launch_override();
+    TORCH_CHECK(!input_bucket || input_bucket == wfp4a8_prefill_bucket<>(
+                    num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, ih),
+                "WFP4A8 launch configuration changed after buffer allocation");
+    const bool fp8_return = input_bucket && bf8_ep8 && can_tune;
     // EP8 uses local rows for dispatch and Pull. The M80/M144 template
     // selection below still depends on the shared workspace capacity.
     const auto ep8_plan = can_tune && bf8_ep8 && !wfp4a8_has_launch_override()
-        ? wfp4a8_ep8_plan(num_tokens, num_max_tokens_per_rank, num_cus) : Wfp4a8Ep8Plan{};
+        ? wfp4a8_ep8_plan(num_tokens, num_max_tokens_per_rank, num_cus, fp8_return)
+        : Wfp4a8Ep8Plan{};
     const bool default_ep8_grid = bf8_ep8 && num_cus == 64 &&
         wfp4a8_env_int("W4A8_GRID", 128) == 128;
+    TORCH_CHECK(!fp8_return ||
+                (y.dim() == 2 && y.is_contiguous() && y.get_device() == c10::cuda::current_device() &&
+                 (reinterpret_cast<uintptr_t>(y.data_ptr()) & 7u) == 0 &&
+                 l1_weights.device() == y.device() && l2_weights.device() == y.device() &&
+                 l1_weights_sf.numel() == 48 * 4608 && l1_weights_sf.device() == y.device() &&
+                 l2_weights_sf.numel() == 48 * 5120 && l2_weights_sf.device() == y.device()),
+                "WFP4A8 prefill requires contiguous output and matching weight scales");
     const bool use_d8 = default_ep8_grid && num_max_tokens_per_rank == 512;
     const int ep8_dispatch = wfp4a8_env_int("W4A8_NDISP", use_d8 ? 8 : 24);
     const bool legacy_ep8_w8 = default_ep8_grid &&
         (ep8_dispatch == 24 || (use_d8 && ep8_dispatch == 8));
     const bool ep8_w8 = ep8_plan.waves ? ep8_plan.waves == 8 : legacy_ep8_w8;
     const bool auto_w8 = (auto_ep4 && (ep4_small_w8 || num_tokens > 384)) || ep8_w8;
-    const bool use_w8 = DG_W4A8_SCHED_OPT && (packed_ep4 || bf8_ep8) && is_gfx938 && fast_math &&
-        wfp4a8_env_int("W4A8_WFP4A8_W8", auto_w8) != 0;
+    const bool use_w8 = fp8_return || (can_tune && (packed_ep4 || bf8_ep8) &&
+        wfp4a8_env_int("W4A8_WFP4A8_W8", auto_w8) != 0);
     const Wfp4a8GridPlan plan = wfp4a8_grid_plan(use_w8 ? 2 : kWfp4a8CtasPerCu);
     const bool use_packed_ep4_policy = packed_ep4 && plan.num_cus == 64 &&
         (use_w8 || plan.grid == 192) &&
@@ -660,11 +722,11 @@ static void wfp4a8_mega_moe_launch(
         wfp4_launch_logged = true;
         printf("[HOST] WFP4A8 launch BM=64 BN=512 grid=%d cus=%d ctas/cu=%d ndisp=%d "
                "epi=%d warps=%d/%d pin=%d pipe=2/2 smem=%zu rank=%d tokens=%d "
-               "expected_tok/e=%.2f l2_tail=%d spin_trap=%d l1_ngroup=%d prepull=%d/%d weight_layout=%s\n",
+               "expected_tok/e=%.2f l2_tail=%d spin_trap=%d l1_ngroup=%d prepull=%d/%d weight_layout=%s return_format=%s\n",
                plan.grid, plan.num_cus, plan.ctas_per_cu, ndisp, std::max(0, plan.grid - ndisp),
                use_w8 ? 8 : 4, use_w8 ? 8 : 4, use_w8 ? 8 : 4, smem_bytes, rank_idx, num_tokens, expected_tokens_per_expert,
                preempt_tail, spin_trap, l1_ngroup, pre_e, pre_p,
-               bf8_weights ? "bf8" : "hipc");
+               bf8_weights ? "bf8" : "hipc", fp8_return ? "fp8" : "bf16");
         fflush(stdout);
     }
 
@@ -687,15 +749,15 @@ static void wfp4a8_mega_moe_launch(
     auto prepare = [&]() {
         launch_wfp4a8_prepare(sym_buf_ptr, local_buf_ptr, num_ranks, num_experts,
                               num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
-                              cached_control, stream);
+                              cached_control, stream, fp8_return ? l2_sf_ptr : nullptr);
         const hipError_t err = hipGetLastError();
         TORCH_CHECK(err == hipSuccess, "WFP4A8 prepare launch failed: ", hipGetErrorString(err));
     };
-#define BMZ_WFP4A8_LAUNCH_MODE(WARPS, TOPK, H, IH, NGROUP, FAST_ACTIVATION, BF8, CAPACITY_BUCKET)            \
+#define BMZ_WFP4A8_LAUNCH_FORMAT(WARPS, TOPK, H, IH, NGROUP, FAST_ACTIVATION, BF8, CAPACITY_BUCKET, FP8_RETURN)            \
     do {                                                                            \
         auto kernel = mega_moe_wfp4a8_kernel_bm64<                                    \
             TOPK, H, IH, 64, WARPS, WARPS, 2, 2, 512, WARPS, kWfp4a8L2PreemptTail, 0, NGROUP,     \
-            kWfp4a8Watchdog, FAST_ACTIVATION, BF8, CAPACITY_BUCKET>;                                   \
+            kWfp4a8Watchdog, FAST_ACTIVATION, BF8, CAPACITY_BUCKET, FP8_RETURN>;                                   \
         const hipError_t occupancy_error =                                          \
             hipOccupancyMaxActiveBlocksPerMultiprocessor(                           \
                 &occ, reinterpret_cast<const void*>(kernel), WARPS * 64, smem_bytes);   \
@@ -712,8 +774,11 @@ static void wfp4a8_mega_moe_launch(
             rank_idx, num_experts_per_rank, num_ranks, num_tokens,                  \
             num_max_tokens_per_rank, activation_clamp, fast_math,                   \
             block_span_ptr, pre_e, pre_p, ndisp,                                    \
-            cached_control);                                                        \
+            cached_control, input_bucket >= 1024);                                  \
     } while (0)
+
+#define BMZ_WFP4A8_LAUNCH_MODE(WARPS, TOPK, H, IH, NGROUP, FAST_ACTIVATION, BF8, CAPACITY_BUCKET) \
+    BMZ_WFP4A8_LAUNCH_FORMAT(WARPS, TOPK, H, IH, NGROUP, FAST_ACTIVATION, BF8, CAPACITY_BUCKET, false)
 
 #define BMZ_WFP4A8_LAUNCH(WARPS, TOPK, H, IH, NGROUP, FAST_ACTIVATION, BF8) \
     BMZ_WFP4A8_LAUNCH_MODE(WARPS, TOPK, H, IH, NGROUP, FAST_ACTIVATION, BF8, 0)
@@ -742,7 +807,14 @@ static void wfp4a8_mega_moe_launch(
         }
     };
 #if DG_W4A8_SCHED_OPT
-    if (use_w8) {
+    if (fp8_return) {
+        if (input_bucket == 512)
+            BMZ_WFP4A8_LAUNCH_FORMAT(8, 6, 5120, 2304, 1, true, true, 512, true);
+        else if (input_bucket == 1024)
+            BMZ_WFP4A8_LAUNCH_FORMAT(8, 6, 5120, 2304, 1, true, true, 1024, true);
+        else
+            BMZ_WFP4A8_LAUNCH_FORMAT(8, 6, 5120, 2304, 1, true, true, 8192, true);
+    } else if (use_w8) {
         // Automatic W8 uses two CTAs per CU. Explicit launches retain the
         // original 64-CU grid condition for the specialized kernels.
         const bool ep8_grid = ep8_plan.waves == 8 ||
@@ -768,6 +840,7 @@ static void wfp4a8_mega_moe_launch(
     }
 #undef BMZ_WFP4A8_LAUNCH
 #undef BMZ_WFP4A8_LAUNCH_MODE
+#undef BMZ_WFP4A8_LAUNCH_FORMAT
 
     {
         const hipError_t err = hipGetLastError();
@@ -840,6 +913,7 @@ static void wfp4a8_mega_moe_launch(
 }
 
 void register_wfp4a8_bindings(pybind11::module& m) {
+    m.def("wfp4a8_prefill_bucket", &wfp4a8_prefill_bucket<>);
     m.attr("WFP4A8_SCHEDULER_VERSION") = 2;
     m.def("get_symm_buffer_size_for_wfp4a8_mega_moe",
           &get_symm_buffer_size_for_wfp4a8_mega_moe,
@@ -852,7 +926,7 @@ void register_wfp4a8_bindings(pybind11::module& m) {
           pybind11::arg("topk_idx"), pybind11::arg("topk_weights"),
           pybind11::arg("out_fp8"), pybind11::arg("out_scale"),
           pybind11::arg("out_topk_idx"), pybind11::arg("out_topk_weights"),
-          pybind11::arg("rows"));
+          pybind11::arg("rows"), pybind11::arg("input_bucket") = 0);
 
     m.def("wfp4a8_mega_moe", &wfp4a8_mega_moe_launch,
           pybind11::arg("y"),
@@ -864,6 +938,7 @@ void register_wfp4a8_bindings(pybind11::module& m) {
           pybind11::arg("rank_idx"), pybind11::arg("num_max_tokens_per_rank"),
           pybind11::arg("num_experts"), pybind11::arg("num_topk"),
           pybind11::arg("activation_clamp") = 10.0f, pybind11::arg("fast_math") = true,
+          pybind11::arg("input_bucket") = 0,
           pybind11::call_guard<pybind11::gil_scoped_release>());
 }
 

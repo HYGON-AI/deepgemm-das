@@ -497,6 +497,12 @@ class SymmBuffer:
     HIP IPC is the default; DG_MEGA_PEER_MEMORY=rpc selects HIP fabric
     handles for supernode runs. Both transports use uncached device memory.
 
+    Automatic WFP4A8 EP8 prefill can use lossy E4M3 return with Packed8
+    weights. The final output is BF16. Use the same model, fast_math and
+    buffer configuration across ranks. Call mega_moe_preprocess on each
+    rank, including ranks with no tokens. Directly populated buffers
+    without preprocessing use the legacy linear layout.
+
     W4A8_HANG_FIX defaults to enabled (auto) on all supported BM64 configs
     (including gfx936 and gfx938 when DG_W4A8_MLS=0): H5120/IH2304/topk6
     EP4 (48), EP8 (48, 52, or 56), or EP16 (24 experts/rank), and
@@ -548,11 +554,22 @@ class SymmBuffer:
         if mode in ("w4a8", "wfp4a8"):
             if mode == "wfp4a8":
                 get_symm_buffer_size = getattr(_C, "get_symm_buffer_size_for_wfp4a8_mega_moe", None)
-                if get_symm_buffer_size is None or not hasattr(_C, "wfp4a8_mega_moe"):
+                if get_symm_buffer_size is None or not hasattr(_C, "wfp4a8_prefill_bucket"):
                     raise RuntimeError(
-                        "WFP4A8 MegaMoE is not in this build. Rebuild without "
+                        "WFP4A8 MegaMoE requires a current extension. Rebuild without "
                         "DG_MEGA_BUILD_WFP4A8=0."
                     )
+                # Pick one input layout for the group, including empty ranks.
+                # Local row counts may differ and can change during replay.
+                shape = (group.size(), num_experts, num_max_tokens_per_rank,
+                         num_topk, hidden, intermediate_hidden)
+                bucket = _C.wfp4a8_prefill_bucket(*shape)
+                layouts = [None] * group.size()
+                dist.all_gather_object(layouts, (shape, bucket), group)
+                if any(peer_shape != shape for peer_shape, _ in layouts):
+                    raise ValueError("WFP4A8 buffer shapes must match across ranks")
+                self._wfp4a8_bucket = bucket if all(b == bucket for _, b in layouts) else 0
+                self._wfp4a8_input = 0  # Manual input starts in linear order.
             else:
                 get_symm_buffer_size = getattr(_C, "get_symm_buffer_size_for_w4a8_mega_moe", None)
                 if not use_w4a8_mls and get_symm_buffer_size is None:
@@ -1589,7 +1606,7 @@ def _wfp4a8_mega_moe(
     """
     if not hasattr(_C, "wfp4a8_mega_moe"):
         raise RuntimeError(
-            "WFP4A8 MegaMoE is not in this build. Rebuild without "
+            "WFP4A8 MegaMoE requires a current extension. Rebuild without "
             "DG_MEGA_BUILD_WFP4A8=0."
         )
     if getattr(sym_buffer, "mode", "w8a8") != "wfp4a8":
@@ -1633,6 +1650,7 @@ def _wfp4a8_mega_moe(
         num_topk,
         activation_clamp,
         fast_math,
+        sym_buffer._wfp4a8_input,
     )
 
 
@@ -1851,7 +1869,7 @@ def mega_moe_preprocess(
     if mode == "wfp4a8":
         if not hasattr(_C, "mega_moe_preprocess_fp8"):
             raise RuntimeError(
-                "WFP4A8 MegaMoE is not in this build. Rebuild without "
+                "WFP4A8 MegaMoE requires a current extension. Rebuild without "
                 "DG_MEGA_BUILD_WFP4A8=0."
             )
         if getattr(sym_buffer, "mode", "w8a8") != "wfp4a8":
@@ -1868,7 +1886,9 @@ def mega_moe_preprocess(
             sym_buffer.topk_idx,
             sym_buffer.topk_weights,
             int(num_tokens),
+            sym_buffer._wfp4a8_bucket,
         )
+        sym_buffer._wfp4a8_input = sym_buffer._wfp4a8_bucket
         return
     if mode != "w8a8":
         raise ValueError(f"mode must be 'w8a8', 'w4a8', or 'wfp4a8', got {mode!r}")
