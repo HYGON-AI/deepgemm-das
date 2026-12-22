@@ -1283,8 +1283,12 @@ void mega_moe_fp8_kernel_unified(
     l2_scheduler.block_idx = sm_idx;  // all blocks use their global SM index
 
     // =====================================================================
-    // Use the unused tail of l2_sf, separately from the [scale,pad,address] rows.
-    constexpr bool kReusePull = kS64HT;
+    // Pool blocks here count kMinCandidateBlockM rows, not GEMM tiles.
+    // HY4 stores six scales per pool row. One spare word per row suffices
+    // for (source rank, token) keys since the pool covers at least nr * Tmax.
+    static_assert(!kHy4W12 || (kFullRowSfStride == kL2Groups &&
+                  kIntermediateHidden / kGroupQuantSize >= kFullRowSfStride + 1));
+    constexpr bool kReusePull = kS64HT || kHy4W12;
     const auto pull_cache = [&]() -> uint32_t* {
         return slices.l2_sf_buffer.get_data_buffer<uint32_t>(0) +
             static_cast<uint64_t>(workspace.num_max_pool_blocks) * kMinCandidateBlockM * kFullRowSfStride;
@@ -1859,7 +1863,7 @@ void mega_moe_fp8_kernel_unified(
                     meta->topk_idx  = my_meta_k;
                 }
                 asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
-                // All 64 lanes have retired their section of the same wave's 5 KiB store.
+                // All 64 lanes have retired their section of the wave's row stores.
                 if constexpr (kReusePull) {
                     if (stable_row && lane < chunk_len && my_meta_r != rank_idx && !hit)
                         __hip_atomic_store(pull_cache()+key, l1_tok_base+lane+1,
