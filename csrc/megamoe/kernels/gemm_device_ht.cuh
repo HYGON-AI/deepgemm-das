@@ -3742,7 +3742,11 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                             owned_inv = (peak > 0.0f)
                                 ? qmax * __frcp_rn(peak) : 0.0f;
                         } else {
-                            owned_inv = (peak > 0.0f && row_scale != 0.0f)
+                            // The first two floats at and above 127 * 2^-128
+                            // overflow 127 * round_f32(1 / peak). Mask those
+                            // groups before the unclamped HY4 pack.
+                            constexpr float kPeakCutoff = kHy4Direct ? 0x1.fc0002p-122f : 0.0f;
+                            owned_inv = (peak > kPeakCutoff && row_scale != 0.0f)
                                 ? (row_scale >= 0.0f ? qmax : -qmax) * __frcp_rn(peak) : 0.0f;
                         }
                         asm volatile("" : "+v"(owned_inv));
@@ -3786,6 +3790,19 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                                     if constexpr (kFp8Return) {
                                         const uint32_t lo = __builtin_hcu_cvt_pk_fp8_f32(low[0], low[1], 0u, false);
                                         pk = __builtin_hcu_cvt_pk_fp8_f32(high[0], high[1], lo, true);
+                                    } else if constexpr (kHy4Direct) {
+                                        // The group peak bounds the rounded product below
+                                        // 127.5. Keep the bias add separate for ties to even.
+                                        const FloatPair bias{0x1.8p23f, 0x1.8p23f};
+                                        asm("v_pk_add_f32 %0, %0, %2\n\t"
+                                            "v_pk_add_f32 %1, %1, %2"
+                                            : "+&v"(low), "+&v"(high) : "v"(bias));
+                                        using Bits2 = uint32_t __attribute__((vector_size(8)));
+                                        const Bits2 lo = __builtin_bit_cast(Bits2, low);
+                                        const Bits2 hi = __builtin_bit_cast(Bits2, high);
+                                        const uint32_t q01 = __builtin_amdgcn_perm(lo[1], lo[0], 0x00000400u);
+                                        const uint32_t q23 = __builtin_amdgcn_perm(hi[1], hi[0], 0x00000400u);
+                                        pk = __builtin_amdgcn_perm(q23, q01, 0x05040100u);
                                     } else {
                                         pk = pack_int8(low, high);
                                     }
