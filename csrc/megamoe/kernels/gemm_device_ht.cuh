@@ -3194,7 +3194,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     // Both K64 halves were published together. While the final even
     // M fragments compute, read the first two odd A fragments into
     // the freed slots and let one request survive the last even wait.
-    constexpr bool kCarryLdsAcrossHalves = (kBand64 || kFixedScale) &&
+    constexpr bool kCarryLdsAcrossHalves = (kBand64 || kFixedScale || kHy4Tail) &&
         kPairA128 && !kExternalAProducer && kMSubtiles == 8 && kASlots == 4;
 
     #define COMPUTE_M_A128_HT(M, B_CUR, B_NXT, PREFETCH, EARLY_ODD)                   \
