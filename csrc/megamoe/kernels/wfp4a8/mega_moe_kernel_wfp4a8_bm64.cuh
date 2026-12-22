@@ -39,27 +39,54 @@ __device__ __forceinline__ void prof_snop_run() {
     }
 }
 
-constexpr uint32_t kSplitDispatchGridSyncIndex   = 0;  // dispatch blocks only
-constexpr uint32_t kSplitCrossRoleGridSyncIndex  = 1;  // all blocks (cross-role)
-constexpr uint32_t kSplitCombineGridSyncIndex    = 2;  // all blocks (pre-rank_barrier)
+// One CTA per launch. Only peer-written indices and Combine rows rotate.
+// Input and send_count are read before L2 completion on every peer, so the
+// second rank barrier protects their reuse on the next ordered invocation.
+__global__ void wfp4a8_prepare_kernel(uint8_t* sym, uint8_t* local_control,
+                                     uint32_t ranks, uint32_t experts, uint32_t capacity,
+                                     uint32_t topk, bool use_cached) {
+    const uint32_t tid = threadIdx.x;
+    auto* base = get_workspace_base(sym, ranks);
+    auto* mailbox = reinterpret_cast<Wfp4a8Mailbox*>(base);
+    const uint64_t epoch = mailbox->device_epoch + 1;
+    if (epoch > 2 && tid < ranks) {
+        auto* peer_base = get_workspace_base(get_peer_buffer_ptrs(sym)[tid], ranks);
+        auto* peer = reinterpret_cast<Wfp4a8Mailbox*>(peer_base);
+        while (__hip_atomic_load(&peer->retired_epoch, __ATOMIC_ACQUIRE,
+                                 __HIP_MEMORY_SCOPE_SYSTEM) < epoch - 2)
+            __builtin_amdgcn_s_sleep(1);
+    }
+    __syncthreads();
 
-// Cross-rank barrier tags
-constexpr uint32_t kSplitBeforePullBarrierTag    = 1;
-// SM90 kAfterWorkspaceCleanBarrierTag：cleanup 后的跨 rank 屏障。
-// 没有它，下一 launch 的 dispatch 广播（远程写 recv_count/recv_count_sum）
-// 会与本 launch 结尾的 cleanup 清零竞态。KA-W4A8-AFTER-CLEAN-BAR
-constexpr uint32_t kSplitAfterWorkspaceCleanBarrierTag = 3;
+    // Never clear peer-written data here: a faster rank may already be
+    // scattering into this slot. Each owner overwrites its valid rows.
+    HCUMegaMoeWorkspace ws(base, ranks, experts, capacity, topk);
+    W4A8LocalControl cached(local_control, ws.num_max_pool_blocks);
+    auto* arrivals = use_cached ? cached.l1_arrival() : ws.get_l1_arrival_count_ptr();
+    auto* masks = use_cached ? cached.l2_mask() : ws.get_l2_arrival_mask_ptr();
+    const uint32_t blocks = ceil_div_u32(ws.num_max_pool_blocks * kMinCandidateBlockM, 64);
+    for (uint32_t i = tid; i < blocks; i += blockDim.x) {
+        arrivals[i] = 0;
+        masks[i] = 0;
+    }
+    for (uint32_t i = tid; i < experts; i += blockDim.x)
+        *ws.get_expert_send_count_ptr(i) = 0;
+    if (tid == 0) {
+        *(use_cached ? cached.l1_ticket() : ws.get_l1_preempt_ticket_ptr()) = 0;
+        *(use_cached ? cached.l2_ticket() : ws.get_l2_preempt_ticket_ptr()) = 0;
+        *cached.progress() = {};
+        mailbox->device_epoch = epoch;
+    }
+}
 
-struct W4A8GemmTimeRec {
-    uint32_t phase;       // 1 = L1, 2 = L2. 0 = empty slot
-    uint32_t expert;
-    uint32_t m_blk;
-    uint32_t n_blk;
-    uint32_t valid_m;
-    uint32_t reserved;
-    uint64_t wait_cycles;
-    uint64_t gemm_cycles;
-};
+static inline void launch_wfp4a8_prepare(
+    uint8_t* sym, uint8_t* local, int ranks, int experts, int capacity,
+    int topk, int hidden, int ih, bool cached, hipStream_t stream) {
+    const auto bytes = get_local_buffer_total_bytes(ranks, experts, capacity, topk, hidden, ih);
+    HCUMegaMoeWorkspace ws(nullptr, ranks, experts, capacity, topk);
+    auto* control = local + (bytes - W4A8LocalControl::num_bytes(ws.num_max_pool_blocks));
+    wfp4a8_prepare_kernel<<<1, 256, 0, stream>>>(sym, control, ranks, experts, capacity, topk, cached);
+}
 
 // Absolute clock64 stamps taken on thread 0 of each block. Subtract on the
 // host. Do not compare the raw stamps across blocks.
@@ -69,32 +96,17 @@ struct W4A8BlockSpan {
     uint64_t t_l1_enter;
     uint64_t t_l1_exit;
     uint64_t t_l2_exit;
+    uint32_t logical_id;
 };
 
 // Write one clock64 stamp immediately. Keeping t_enter / t_pull_go /
 // t_l1_enter in locals lets them cross both GEMMs and spill.
 // KA-W4A8-BM64-SPILL23
 __device__ __forceinline__ void w4a8_stamp_span(
-    W4A8BlockSpan* block_span, bool time_on, uint32_t thread_idx, uint32_t sm_idx,
+    W4A8BlockSpan* block_span, uint32_t thread_idx, uint32_t sm_idx,
     uint64_t W4A8BlockSpan::*field) {
-    if (!(time_on && block_span != nullptr && thread_idx == 0)) return;
+    if (!block_span || thread_idx != 0) return;
     block_span[sm_idx].*field = clock64();
-}
-
-__device__ __forceinline__ void w4a8_store_gemm_time(
-    W4A8GemmTimeRec* buf, uint32_t cap, uint32_t sm, uint32_t slot,
-    uint32_t phase, uint32_t expert, uint32_t m_blk, uint32_t n_blk,
-    uint32_t valid_m, uint64_t wait_cycles, uint64_t gemm_cycles) {
-    if (buf == nullptr || slot >= cap) return;
-    W4A8GemmTimeRec& rec = buf[static_cast<uint64_t>(sm) * cap + slot];
-    rec.phase = phase;
-    rec.expert = expert;
-    rec.m_blk = m_blk;
-    rec.n_blk = n_blk;
-    rec.valid_m = valid_m;
-    rec.reserved = 0;
-    rec.wait_cycles = wait_cycles;
-    rec.gemm_cycles = gemm_cycles;
 }
 
 template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
@@ -108,7 +120,8 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           uint32_t kL2PreemptTail = 0,
           uint32_t kSpinTrap = 0,
           uint32_t kL1NGroup = 1, bool kWatchdog = true,
-          bool kFastFp4Activation = false, bool kBf8Weights = false>
+          bool kFastFp4Activation = false, bool kBf8Weights = false,
+          uint32_t kCapacityBucket = 0>
 __global__ __launch_bounds__(kNumTotalWarps * kWarpSize, kNumTotalWarps == 8 ? 4 : 1)
 void mega_moe_wfp4a8_kernel_bm64(
     hip_bfloat16* y,
@@ -126,10 +139,7 @@ void mega_moe_wfp4a8_kernel_bm64(
     int num_max_tokens_per_rank,
     float activation_clamp,
     bool fast_math,
-    W4A8GemmTimeRec* gemm_time,
-    uint32_t gemm_time_cap,
     W4A8BlockSpan* block_span,
-    uint32_t* expert_tokens,
     int prepull_experts,   // E: experts pulled by all CTAs before the split
     int pull_ctas,        // P: CTAs that keep pulling after the split
     uint32_t num_dispatch_ctas,
@@ -157,7 +167,7 @@ void mega_moe_wfp4a8_kernel_bm64(
     static_assert(kL1PipeStage == 2 && kL2PipeStage == 2,
                   "W4A8 HIPC production path is PIPE_STAGE=2");
     // KA-W4A8-L1-PREPULL: E/P are runtime args. The host guarantees
-    // (E == 0) == (P == 0), 0 < P < num_ctas and 0 < E <= experts_per_rank;
+    // (E == 0) == (P == 0), P <= num_ctas and E <= experts_per_rank;
     // P == 0 is the legacy full pull. No template instantiation is needed.
     // KA-W4A8-SPIN-TRAP-TMPL: 0 removes clock checks and mega_spin_trap.
     static_assert(kSpinTrap == 0, "BM64 builds without spin-trap diagnostics");
@@ -165,15 +175,11 @@ void mega_moe_wfp4a8_kernel_bm64(
     const uint32_t num_ctas   = gridDim.x;
     const uint32_t sm_idx     = blockIdx.x;
     const uint32_t thread_idx = threadIdx.x;
-    const bool time_on = gemm_time != nullptr;
-    w4a8_stamp_span(block_span, time_on, thread_idx, sm_idx, &W4A8BlockSpan::t_enter);
+    w4a8_stamp_span(block_span, thread_idx, sm_idx, &W4A8BlockSpan::t_enter);
     const uint32_t warp_idx   = thread_idx / kWarpSizeLocal;
     const uint32_t lane       = thread_idx % kWarpSizeLocal;
 
-    const bool is_dispatch_block = sm_idx < num_dispatch_ctas;
-    const uint32_t dispatch_sm_idx = sm_idx;                          // 0..num_dispatch_ctas-1
-
-    const uint32_t epilogue_warp_idx = warp_idx;  // 0..15
+    const uint32_t epilogue_warp_idx = warp_idx;
 
     // GEMM tile constants
     constexpr uint32_t BLOCK_M = kBlockMTile;
@@ -203,6 +209,7 @@ void mega_moe_wfp4a8_kernel_bm64(
     // Workspace & sym buffer (same pattern as original kernel)
     // =====================================================================
     uint8_t* workspace_base = get_workspace_base(sym_buffer, num_ranks);
+    auto* mailbox = reinterpret_cast<Wfp4a8Mailbox*>(workspace_base);
     uint32_t* watchdog = nullptr;
     if constexpr (kWatchdog) {
         HCUMegaMoeWorkspace wd_layout(workspace_base, num_ranks,
@@ -215,7 +222,7 @@ void mega_moe_wfp4a8_kernel_bm64(
     HCUMegaMoeWorkspace& workspace = *reinterpret_cast<HCUMegaMoeWorkspace*>(smem_workspace_storage);
     __shared__ __align__(16) struct {
         uint32_t num_experts;
-        uint32_t kNumPoolBlocks;
+        uint32_t logical_id;
         uint32_t kNumExpertsPerLane;
         uint32_t kNumRanksPerLane;
     } smem_uniform;
@@ -224,7 +231,7 @@ void mega_moe_wfp4a8_kernel_bm64(
                                               static_cast<uint32_t>(num_experts_per_rank) * num_ranks,
                                               num_max_tokens_per_rank, kNumTopk);
         smem_uniform.num_experts = static_cast<uint32_t>(num_experts_per_rank) * static_cast<uint32_t>(num_ranks);
-        smem_uniform.kNumPoolBlocks = workspace.num_max_pool_blocks;
+        workspace.slot = (mailbox->device_epoch - 1) & 1u;
         smem_uniform.kNumExpertsPerLane = (static_cast<uint32_t>(num_experts_per_rank) + 63) / 64;
         smem_uniform.kNumRanksPerLane = (static_cast<uint32_t>(num_ranks) + 63) / 64;
     }
@@ -244,7 +251,7 @@ void mega_moe_wfp4a8_kernel_bm64(
         slices = slice_sym_buffers(workspace_base, local_buffer, num_ranks,
                                     static_cast<uint32_t>(num_experts_per_rank) * num_ranks,
                                     num_max_tokens_per_rank, kNumTopk,
-                                    kHidden, kIntermediateHidden);
+                                    kHidden, kIntermediateHidden, workspace.slot);
         sym.peer_buffer_ptrs = get_peer_buffer_ptrs(sym_buffer);
         sym.rank_idx = rank_idx;
         sym.num_ranks = num_ranks;
@@ -303,17 +310,14 @@ void mega_moe_wfp4a8_kernel_bm64(
     constexpr uint32_t kSchedulerTableCopies = kShareSchedulerTables ? 1 : kNumTotalWarps;
     __shared__ uint32_t smem_expert_counts[kSchedulerTableCopies * kWarpSizeLocal * kW4A8ExpertsPerLaneCap];
 
-    // These four fields have only local GPU producers/consumers. Keep
-    // peer-visible workspace state in IPC; choose the control allocation
-    // through uniform shared pointers so both A/B modes run one kernel.
+    // Only local CTAs consume these fields. Progress always lives in
+    // cached memory, even with IPC-backed arrival counts and tickets.
     struct ControlPointers {
         uint32_t* l1_arrival;
         uint64_t* l2_mask;
         uint32_t* l1_ticket;
         uint32_t* l2_ticket;
-        uint32_t* dispatch_grid_sync;
-        uint32_t* cross_role_grid_sync;
-        uint32_t* combine_grid_sync;
+        Wfp4a8Progress* progress;
     };
     __shared__ ControlPointers control;
     if (thread_idx==0) {
@@ -323,24 +327,35 @@ void mega_moe_wfp4a8_kernel_bm64(
         control.l2_mask=use_cached_local_control?cached.l2_mask():workspace.get_l2_arrival_mask_ptr();
         control.l1_ticket=use_cached_local_control?cached.l1_ticket():workspace.get_l1_preempt_ticket_ptr();
         control.l2_ticket=use_cached_local_control?cached.l2_ticket():workspace.get_l2_preempt_ticket_ptr();
-        const bool local_grid_sync = kPairM && use_cached_local_control;
-        control.dispatch_grid_sync = local_grid_sync ? cached.grid_sync(0)
-            : workspace.get_grid_sync_count_ptr<kSplitDispatchGridSyncIndex>();
-        control.cross_role_grid_sync = local_grid_sync ? cached.grid_sync(1)
-            : workspace.get_grid_sync_count_ptr<kSplitCrossRoleGridSyncIndex>();
-        control.combine_grid_sync = local_grid_sync ? cached.grid_sync(2)
-            : workspace.get_grid_sync_count_ptr<kSplitCombineGridSyncIndex>();
+        control.progress = cached.progress();
+        smem_uniform.logical_id = __hip_atomic_fetch_add(
+            &control.progress->entry_id, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if (block_span)
+            block_span[sm_idx].logical_id = smem_uniform.logical_id;
     }
     __syncthreads();
+    const uint32_t logical_id = __builtin_amdgcn_readfirstlane(smem_uniform.logical_id);
 
     // KA-W4A8-BM64-FUSED-PHASE: A LDS and the 64*13 ratio table share one
     // align(256) object so A stays at LDS offset 0. The ratio table is live
     // during the L2 K-group loop, so it cannot overlay the 8192-byte A LDS.
     constexpr uint32_t kPairedTailRows = kW8MergedTailRows;
-    constexpr uint32_t kAStageRows = kPairM ? 2 * BLOCK_M : BLOCK_M;
-    constexpr uint32_t kMathRows = kAStageRows + (kPairM ? kPairedTailRows : 0);
-    // The additional M16 A fragment is loaded into registers, outside these two banks.
-    constexpr uint32_t kALdsBytes = kAStageRows * BLOCK_K * 2;
+    constexpr bool kUseM80 = kPairM && kCapacityBucket == 512;
+    constexpr uint32_t kPairedMBlocks = !kPairM ? 0 : (kUseM80 ? 1 : 2);
+    // The large EP8 paths keep the optional ninth M16 in both A banks.
+    constexpr bool kPrefill = kPairM && wfp4a8::w8::kPrefill<kCapacityBucket>;
+    constexpr bool kFoldMask = kPrefill && !kWatchdog && kSpinTrap == 0 &&
+        wfp4a8::w8::kMatrixLayout<kCapacityBucket,false> &&
+        wfp4a8::w8::kMatrixLayout<kCapacityBucket,true>;
+    static_assert(!kFoldMask || (kPairedMBlocks == 2 && BLOCK_M == 64 &&
+                  kL1NGroup == 1 && kPairedTailRows == 16 && kNumL1BlockNs == 9));
+    constexpr bool kFoldRows = kFoldMask;
+    constexpr uint32_t kMathRows = kFoldRows ? 160u :
+        (kPairM ? kPairedMBlocks * BLOCK_M + kPairedTailRows : BLOCK_M);
+    constexpr bool kStageNinth = kPrefill;
+    constexpr uint32_t kAStageRows = (kUseM80 || kStageNinth) ? kMathRows
+        : (kPairM ? 2 * BLOCK_M : BLOCK_M);
+    constexpr uint32_t kALdsBytes = kAStageRows * BLOCK_K * (kUseM80 ? 4 : 2);
     static_assert(!kPairM || kMathRows * kNumMathWarps * sizeof(float) <= kALdsBytes,
                   "the L1 epilogue's row maxima overlay the released A banks");
     // KA-W4A8-L1-NGROUP: 组宽必须等于 L1 一个组产出的列数，否则 L2 读 A scale 的行距错。
@@ -358,6 +373,8 @@ void mega_moe_wfp4a8_kernel_bm64(
     // per row (SQTT: 1046 + 859 clk/row at the two vmcnt(0) drains).
     constexpr uint32_t kL2DescRows = kMathRows;
     constexpr uint32_t kL2DescBytes = kL2DescRows * sizeof(uint64_t);
+    static_assert(!kFoldRows || (kALdsBytes == 20480u && kScaleBytes == 5888u &&
+                  kL2DescBytes == 1280u));
     __shared__ __align__(256) char smem_gemm[kALdsBytes + kScaleBytes + kL2DescBytes];
     char* smem_w4a8_a_lds = smem_gemm;
     float* smem_group_scale = reinterpret_cast<float*>(smem_gemm + kALdsBytes);
@@ -366,175 +383,135 @@ void mega_moe_wfp4a8_kernel_bm64(
                   "scatter descriptor area must stay 8-byte aligned");
 
     // =====================================================================
-    // Zero SMEM and workspace
-    // =====================================================================
-    for (uint32_t i = thread_idx; i < smem_uniform.num_experts; i += kNumThreads)
-        smem_expert_count[i] = 0;
-
-    // Zero the L1 arrival mask. This kernel does not use l2_quant_done.
-    if (!is_dispatch_block) {
-        for (uint32_t i = thread_idx; i < smem_uniform.kNumPoolBlocks; i += kNumThreads) {
-            *(control.l2_mask + i) = 0ull;
-        }
-    }
-    // KA-W4A8-FULL-PREEMPT: the two ticket counters are left at 0 by the
-    // previous launch's tail (see the combine section); the host allocation
-    // memset covers the first launch, so no per-launch reset is needed here.
-    __syncthreads();
-
-    // =====================================================================
-    // BM64 uses receiver-local count reconstruction: one marker per source
-    // rank, independently of the dispatch CTA count and the E/P pull split.
+    // Counts and masks are immutable to late entrants. Only prepare resets
+    // the per-launch counters, before the first CTA is admitted.
     // =====================================================================
     using Scheduler = MegaMoEScheduler<
         BLOCK_M, BLOCK_N, BLOCK_K,
         L1_SHAPE_N, L1_SHAPE_K,
         L2_SHAPE_N, L2_SHAPE_K,
-        0, 0,  // Runtime grid/dispatch counts, supplied to the scheduler below.
-        kW4A8ExpertsPerLaneCap,
-        kL2PreemptTail,
-        kSpinTrap,
-        kL1NGroup, true, kShareSchedulerTables, kPairM,
-        /*kL2LargeMFirst=*/kPairM && kBf8Weights>;
+        kW4A8ExpertsPerLaneCap, kL1NGroup, kShareSchedulerTables, kPairedMBlocks,
+        /*kL2LargeMFirst=*/kPairM && !kUseM80 && kBf8Weights && !kPrefill, kFoldRows>;
     watchdog_mark<kWatchdog>(watchdog, 4);
     const uint32_t scheduler_table_idx = kShareSchedulerTables ? 0 : warp_idx;
-    Scheduler scheduler(workspace, num_experts_per_rank, num_ranks,
-                        smem_expert_counts + scheduler_table_idx * kWarpSizeLocal * kW4A8ExpertsPerLaneCap,
-                        num_ctas, num_dispatch_ctas);
+    Scheduler scheduler(workspace, smem_expert_counts +
+                        scheduler_table_idx * kWarpSizeLocal * kW4A8ExpertsPerLaneCap);
 
     // =====================================================================
-    // DISPATCH BLOCKS: all four warps do dispatch work
+    // D is the number of virtual shards. No shard belongs to an unscheduled
+    // CTA. The first logical CTA can finish dispatch and both rank barriers.
     // =====================================================================
-    if (is_dispatch_block) {
-        DG_DBUG_PRINTF_IF(thread_idx == 0 && dispatch_sm_idx == 0,
-                          "[DBUG] DSP-SPLIT r=%d entered dispatch, dsms=%u\n",
-                          rank_idx, num_dispatch_ctas);
+    if (logical_id < num_dispatch_ctas) {
+        __shared__ uint32_t shard;
+        uint32_t done = 0;
+        while (true) {
+            if (thread_idx == 0)
+                shard = __hip_atomic_fetch_add(&control.progress->dispatch_next, 1u,
+                                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __syncthreads();
+            const uint32_t dispatch_sm_idx = __builtin_amdgcn_readfirstlane(shard);
+            if (dispatch_sm_idx >= num_dispatch_ctas) break;
+            for (uint32_t i = thread_idx; i < smem_uniform.num_experts; i += kNumThreads)
+                smem_expert_count[i] = 0;
+            __syncthreads();
 
-        auto read_topk_idx = [&](auto process) {
-            #pragma unroll
-            for (uint32_t i = (dispatch_sm_idx * kNumTotalWarps + warp_idx) * kNumTokensPerWarp;
-                 i < static_cast<uint32_t>(num_tokens);
-                 i += num_dispatch_ctas * kNumTotalWarps * kNumTokensPerWarp) {
-                int expert_idx = -1;
-                if (i + (lane / kNumTopk) < static_cast<uint32_t>(num_tokens) && lane < kNumActivateLanes) {
-                    expert_idx = static_cast<int>(
-                        *(slices.input_topk_idx_buffer.get_data_buffer<int64_t>(i) + lane));
-                    if (expert_idx >= 0)
-                        process(i * kNumTopk + lane, expert_idx);
-                }
-                // __syncwarp();
-            }
-        };
-
-        // ① Count tokens per expert
-        read_topk_idx([&](uint32_t token_topk_idx, int expert_idx) {
-            __hip_atomic_fetch_add(smem_expert_count + expert_idx, 1u,
-                                   __ATOMIC_RELAXED, __memory_scope_work_group);
-        });
-        // __syncwarp();
-        __syncthreads();  // replaced sync_dispatch("D#1")
-
-        // ② Stake out per-expert SM offsets
-        for (uint32_t i = thread_idx; i < smem_uniform.num_experts; i += kNumThreads) {
-            const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(smem_expert_count[i]);
-            smem_expert_count[i] = static_cast<uint32_t>(
-                atomicAdd_system(reinterpret_cast<unsigned long long*>(
-                    workspace.get_expert_send_count_ptr(i)), send_value));
-        }
-        __syncthreads();  // replaced sync_dispatch("D#2")
-
-        // ③ Write source token-topk indices to remote ranks
-        read_topk_idx([&](uint32_t token_topk_idx, int expert_idx) {
-            const auto dst_rank_idx = expert_idx / num_experts_per_rank;
-            const auto dst_local_expert_idx = expert_idx % num_experts_per_rank;
-            const auto dst_slot = __hip_atomic_fetch_add(smem_expert_count + expert_idx, 1u,
-                                   __ATOMIC_RELAXED, __memory_scope_work_group);
-            const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
-                dst_local_expert_idx, sym.rank_idx, dst_slot);
-            *static_cast<uint32_t*>(sym_map(const_cast<uint32_t*>(dst_ptr), dst_rank_idx)) = token_topk_idx;
-        });
-
-        // Publish every writer's send_count / remote source-index stores
-        // before the local join and the single-CTA cross-rank barrier.
-        __threadfence_system();
-        __syncthreads();
-        grid_sync<kSpinTrap, kWatchdog>(control.dispatch_grid_sync,
-                  num_dispatch_ctas, watchdog);
-        __syncthreads();
-
-        // One rank-barrier participant per rank. The following local join
-        // holds every other dispatch CTA until CTA0 has crossed tag1.
-        if (dispatch_sm_idx == 0)
-            rank_barrier<kSpinTrap, kWatchdog>(signal_buffers, rank_idx, num_ranks,
-                                    kSplitBeforePullBarrierTag, watchdog);
-        grid_sync<kSpinTrap, kWatchdog>(control.dispatch_grid_sync,
-                  num_dispatch_ctas, watchdog);
-        __syncthreads();
-
-        // Pull source send_count rows and rebuild receive counts locally.
-        // Tag1 guarantees completeness; hi32 != 0 only detects a stale zero.
-        // Exactly one thread owns each (source, local expert), even for zero
-        // token counts. Source dispatch counts are not copied into recv_sum.
-        watchdog_mark<kWatchdog>(watchdog, 4);
-        for (uint32_t src = dispatch_sm_idx;
-             src < static_cast<uint32_t>(num_ranks); src += num_dispatch_ctas) {
-            const auto* src_send = reinterpret_cast<volatile const uint64_t*>(
-                sym_map(workspace.get_expert_send_count_ptr(
-                            static_cast<uint32_t>(rank_idx) * num_experts_per_rank), src));
-            for (uint32_t e = thread_idx;
-                 e < static_cast<uint32_t>(num_experts_per_rank); e += kNumThreads) {
-                uint64_t status = 0;
-                long long start_time = 0;
-                if constexpr (kSpinTrap != 0)
-                    start_time = clock64();
-                do {
-                    status = __hip_atomic_load(src_send + e, __ATOMIC_ACQUIRE,
-                                               __HIP_MEMORY_SCOPE_SYSTEM);
-                    if (static_cast<uint32_t>(status >> 32) != 0)
-                        break;
-                    if constexpr (kSpinTrap != 0) {
-                        if (clock64() - start_time > kSpinTrapCycles)
-                            mega_spin_trap("pull_send_count", src, e,
-                                           static_cast<uint32_t>(rank_idx),
-                                           static_cast<uint32_t>(status >> 32), status, 0);
+            auto read_topk_idx = [&](auto process) {
+                #pragma unroll
+                for (uint32_t i = (dispatch_sm_idx * kNumTotalWarps + warp_idx) * kNumTokensPerWarp;
+                     i < static_cast<uint32_t>(num_tokens);
+                     i += num_dispatch_ctas * kNumTotalWarps * kNumTokensPerWarp) {
+                    int expert_idx = -1;
+                    if (i + (lane / kNumTopk) < static_cast<uint32_t>(num_tokens) && lane < kNumActivateLanes) {
+                        expert_idx = static_cast<int>(
+                            *(slices.input_topk_idx_buffer.get_data_buffer<int64_t>(i) + lane));
+                        if (expert_idx >= 0)
+                            process(i * kNumTopk + lane, expert_idx);
                     }
-                    __builtin_amdgcn_s_sleep(1);
-                } while (true);
-                __hip_atomic_store(workspace.get_expert_recv_count_ptr(src, e),
-                                   status & 0xffffffffull, __ATOMIC_RELEASE,
-                                   __HIP_MEMORY_SCOPE_AGENT);
-                atomicAdd_system(reinterpret_cast<unsigned long long*>(
-                                     workspace.get_expert_recv_count_sum_ptr(e)),
-                                 (1ull << 32) | (status & 0xffffffffull));
+                }
+            };
+
+            // ① Count tokens per expert
+            read_topk_idx([&](uint32_t token_topk_idx, int expert_idx) {
+                __hip_atomic_fetch_add(smem_expert_count + expert_idx, 1u,
+                                       __ATOMIC_RELAXED, __memory_scope_work_group);
+            });
+            __syncthreads();
+
+            // ② Stake out per-expert SM offsets
+            for (uint32_t i = thread_idx; i < smem_uniform.num_experts; i += kNumThreads) {
+                const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(smem_expert_count[i]);
+                smem_expert_count[i] = static_cast<uint32_t>(
+                    atomicAdd_system(reinterpret_cast<unsigned long long*>(
+                        workspace.get_expert_send_count_ptr(i)), send_value));
             }
+            __syncthreads();
+
+            // ③ Write source token-topk indices to remote ranks
+            read_topk_idx([&](uint32_t token_topk_idx, int expert_idx) {
+                const auto dst_rank_idx = expert_idx / num_experts_per_rank;
+                const auto dst_local_expert_idx = expert_idx % num_experts_per_rank;
+                const auto dst_slot = __hip_atomic_fetch_add(smem_expert_count + expert_idx, 1u,
+                                       __ATOMIC_RELAXED, __memory_scope_work_group);
+                const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
+                    dst_local_expert_idx, sym.rank_idx, dst_slot);
+                *static_cast<uint32_t*>(sym_map(const_cast<uint32_t*>(dst_ptr), dst_rank_idx)) = token_topk_idx;
+            });
+
+            ++done;
+            __syncthreads();  // all waves finished using the shard histogram
         }
-        __syncthreads();
+        if (done) {
+            __threadfence_system();
+            __syncthreads();
+            if (thread_idx == 0)
+                __hip_atomic_fetch_add(&control.progress->dispatch_done, done,
+                                       __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        }
     }
 
-    // Receive counts are rebuilt. Every CTA follows the original E/P pull.
-    grid_sync<kSpinTrap, kWatchdog>(control.cross_role_grid_sync, num_ctas, watchdog);
-    __syncthreads();
-    w4a8_stamp_span(block_span, time_on, thread_idx, sm_idx, &W4A8BlockSpan::t_pull_go);
+    if (logical_id == 0) {
+        wait_for_work(&control.progress->dispatch_done, num_dispatch_ctas);
+        rank_barrier<kSpinTrap, kWatchdog>(signal_buffers, rank_idx, num_ranks,
+                                           2 * workspace.slot, watchdog);
+        __syncthreads();
+        __threadfence_system();
+
+        // Every source contributes exactly one row, including zero counts.
+        // Cache in LDS before summing. Only this admitted CTA ever reads the
+        // peers' send_count, and all reads finish before pull_ready.
+        for (uint32_t i = thread_idx; i < smem_uniform.num_experts; i += kNumThreads) {
+            const uint32_t src = i / num_experts_per_rank;
+            const uint32_t e = i % num_experts_per_rank;
+            auto* ptr = workspace.get_expert_send_count_ptr(rank_idx * num_experts_per_rank + e);
+            auto* remote = reinterpret_cast<uint64_t*>(sym_map(ptr, src));
+            const uint32_t n = __hip_atomic_load(remote, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            smem_expert_count[i] = n;
+            workspace.get_expert_recv_count_ptr()[i] = n;
+        }
+        __syncthreads();
+        if (thread_idx < static_cast<uint32_t>(num_experts_per_rank)) {
+            uint32_t sum = 0;
+            for (int src = 0; src < num_ranks; ++src)
+                sum += smem_expert_count[src * num_experts_per_rank + thread_idx];
+            __hip_atomic_store(workspace.get_expert_recv_count_sum_ptr(thread_idx),
+                               (uint64_t(num_ranks) << 32) | sum,
+                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        __threadfence();
+        __syncthreads();
+        if (thread_idx == 0)
+            __hip_atomic_store(&control.progress->pull_ready, 1u,
+                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    wait_for_work(&control.progress->pull_ready, 1);
+    w4a8_stamp_span(block_span, thread_idx, sm_idx, &W4A8BlockSpan::t_pull_go);
     watchdog_mark<kWatchdog>(watchdog, 10);
 
-    // ⑦ Token / SF pull. One wave owns token_idx, token_idx+stride, ...
+    // Each wave claims chunks of real rows, excluding physical M64 padding.
     scheduler.fetch_expert_recv_count();
-    if (time_on && sm_idx == 0 && expert_tokens != nullptr) {
-        for (uint32_t e = warp_idx; e < static_cast<uint32_t>(num_experts_per_rank);
-             e += kNumTotalWarps) {
-            const uint32_t ntok = scheduler.get_num_tokens(e);
-            if (lane == 0) expert_tokens[e] = ntok;
-        }
-    }
 
-    // KA-W4A8-PULL-LDS-RECV: recv_count[rank][local expert] goes into LDS once.
-    // A wave's tokens are 864 apart and an expert has ~T*6/epr tokens, so the
-    // per-expert cache in the callback misses on almost every token and used
-    // to reload global memory each time. smem_expert_count is dead here: only
-    // ①–③ use it, ④ ends with __syncthreads, and the other blocks only zero
-    // it. It holds num_experts = num_ranks * epr entries, the table's size.
-    // recv_count is visible after S3 for the same reason the old per-token
-    // load was: every rank's ⑤ is fenced by its rank_barrier(1).
+    // The dispatch histogram is dead after pull_ready. Reuse that LDS for
+    // the local copy of the source counts.
     uint32_t* smem_recv_count = smem_expert_count;
     for (uint32_t i = thread_idx; i < smem_uniform.num_experts; i += kNumThreads)
         smem_recv_count[i] = static_cast<uint32_t>(workspace.get_expert_recv_count_ptr()[i]);
@@ -568,11 +545,8 @@ void mega_moe_wfp4a8_kernel_bm64(
         return static_cast<int64_t>((static_cast<uint64_t>(hi) << 32) | lo);
     };
 
-    // KA-W4A8-L1-PREPULL: the token walk lives in the scheduler
-    // (for_each_pulled_token). The callback body is the old pull loop body:
-    // per-expert rank-count cache (now from LDS), round-robin rank selection,
-    // P2P / SF / weight copies, metadata + l1_arrival_count publish.
-    const uint32_t wave_token0 = sm_idx * kNumTotalWarps + warp_idx;
+    // Keep round-robin source selection and per-expert LDS counts independent
+    // of which wave claims a chunk of the flattened receive sequence.
     // P2P copy: nontemporal load/store to bypass L1 cache
     // Use vec<int32_t, 4> (GCC vector type) instead of int4 (HIP_vector_type)
     // because __builtin_nontemporal_load/store only supports integer/float/vector types.
@@ -581,21 +555,23 @@ void mega_moe_wfp4a8_kernel_bm64(
     constexpr uint32_t kPullIters = kNumInt4 / kWarpSizeLocal;
     static_assert(kNumInt4 % kWarpSizeLocal == 0,
                   "token pull iters must cover kHidden");
-    auto run_pull = [&](uint32_t expert_begin, uint32_t expert_end, uint32_t wave_stride) {
+    auto run_pull = [&](uint32_t expert_begin, uint32_t expert_end, uint32_t* pull_next) {
+        // Pull uses the same workspace slot and metadata bases on every ticket.
+        const uint32_t* idx_base = kPrefill ?
+            w4a8_uniform_ptr(workspace.get_src_token_topk_idx_ptr()) : nullptr;
+        auto* meta_base = kPrefill ? w4a8_uniform_ptr(workspace.get_token_src_metadata_ptr()) : nullptr;
+        const uint32_t idx_stride = workspace.num_max_recv_tokens_per_expert;
         int      cached_expert_idx = -1;
         uint32_t stored_rank_count[kMaxRanksPerLane] = {};
         // KA-W4A8-PULL-DEFER: token i's stores and its l1_arrival_count
         // release move into token i+1's callback. Its payload stays in
         // registers until token i+1's src index load is issued. The stores
-        // then drain under that load's wait, and the release atomic drains
-        // under token i+1's payload wait. Each token waits twice (index,
-        // payload) instead of four times (WAR on the previous store's
-        // registers at the loop head, index, payload, stores before the
-        // release). The release still follows all of token i's stores: the
-        // index wait is vmcnt(0), and the RELEASE atomic orders them again.
-        // The last token is flushed after the walk. Everything pending is
-        // wave-uniform except the payload, which is per lane.
+        // then drain with that index load, and the release atomic drains
+        // under token i+1's payload wait. Keep pending data across dynamic
+        // chunk boundaries, flushing once at the end of each segment.
         bool     has_pending = false;
+        constexpr bool matrix_pull = kPairM && wfp4a8::w8::kMatrixLayout<kCapacityBucket, false>;
+        bool pending_matrix = false;
         uint32_t pend_block = 0, pend_pool_token = 0;
         uint32_t pend_rank = 0, pend_src_token = 0, pend_topk = 0;
         float    pend_sf = 0.0f, pend_w = 0.0f;
@@ -670,30 +646,52 @@ void mega_moe_wfp4a8_kernel_bm64(
         };
         auto store_pending = [&]() {
             if (!has_pending) return;
-            #pragma unroll
-            for (uint32_t k = 0; k < kPullIters; ++k)
-                __builtin_nontemporal_store(pend_buf[k], pend_dst[k]);
+            if (matrix_pull && pending_matrix) {
+                // Preserve the K64 group and the order of all Packed8 weights.
+                // The matrix read takes K8 fragments g and g+4 for each lane.
+                using pair_t = __attribute__((__vector_size__(8))) int32_t;
+                auto* row = reinterpret_cast<pair_t*>(
+                    slices.l1_token_buffer.get_data_buffer<uint8_t>(pend_pool_token));
+                #pragma unroll
+                for (uint32_t k = 0; k < kPullIters; ++k) {
+                    const uint32_t j = lane + k * kWarpSizeLocal;
+                    const uint32_t dst = (j / 4) * 8 + (j & 3);
+                    const auto v = pend_buf[k];
+                    __builtin_nontemporal_store(pair_t{v[0], v[1]}, row + dst);
+                    __builtin_nontemporal_store(pair_t{v[2], v[3]}, row + dst + 4);
+                }
+            } else {
+                #pragma unroll
+                for (uint32_t k = 0; k < kPullIters; ++k)
+                    __builtin_nontemporal_store(pend_buf[k], pend_dst[k]);
+            }
             if (lane == 0) {
                 __builtin_nontemporal_store(pend_sf, slices.l1_sf_buffer.get_data_buffer<float>(pend_pool_token));
                 if constexpr ((DG_W4A8_RUNTIME_OPT & 4)==0)
                     __builtin_nontemporal_store(pend_w, slices.l1_topk_weights_buffer.get_data_buffer<float>(pend_pool_token));
-                auto* meta = workspace.get_token_src_metadata_ptr(pend_pool_token);
+                auto* meta = (kPrefill ? meta_base + pend_pool_token : workspace.get_token_src_metadata_ptr(pend_pool_token));
                 meta->rank_idx = pend_rank;
                 meta->token_idx = pend_src_token;
                 meta->topk_idx = pend_topk;
             }
         };
         auto release_pending = [&]() {
-            if (has_pending && lane == 0)
+            if (!has_pending) return;
+            // Retire every lane's payload and metadata stores before lane 0
+            // publishes arrival, including the final row with no next load.
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+            __builtin_amdgcn_sched_barrier(0);
+            if (lane == 0)
                 __hip_atomic_fetch_add(
                     (control.l1_arrival + pend_block), 1,
                     __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             has_pending = false;
         };
         scheduler.for_each_pulled_token(
-            expert_begin, expert_end, wave_token0, wave_stride,
+            expert_begin, expert_end, pull_next,
             [&](uint32_t cur_expert, uint32_t token_idx_in_expert,
-                uint32_t pool_token_idx, uint32_t pool_block_idx) {
+                uint32_t pool_token_idx, uint32_t pool_block_idx, uint32_t rows_in_expert) {
             const int current_expert_idx = static_cast<int>(cur_expert);
             if (cached_expert_idx != current_expert_idx) {
                 cached_expert_idx = current_expert_idx;
@@ -720,63 +718,98 @@ void mega_moe_wfp4a8_kernel_bm64(
             if constexpr (kSpinTrap != 0)
                 rank_sel_t0 = clock64();
 
-            while (true) {
-                uint32_t num_actives_in_lane = 0;
-                uint32_t min_in_lane = 0xffffffff;
+            // Rotate among the source ranks still holding rows for this expert.
+            // Short ranks drop out once their last round is complete.
+            const bool ep8_rr = kPrefill && kSpinTrap == 0 && num_ranks == 8;
+            // For these rounds all eight ranks still have a token.
+            if (ep8_rr && __ballot(stored_rank_count[0] > (token_idx_in_expert >> 3)) == 0xffull) {
+                current_rank_in_expert_idx = token_idx_in_expert & 7u;
+                token_idx_in_rank = token_idx_in_expert >> 3;
+            } else if (ep8_rr) {
+                // P(h) = sum_j min(c_j, h) tickets precede round h.
+                // Rank i participates in the ticket's round iff ticket < P(c_i).
+                const uint32_t c = stored_rank_count[0];
+                uint32_t end_ticket = 0;
                 #pragma unroll
-                for (uint32_t i = 0; i < kMaxRanksPerLane; ++i) {
-                    if (i >= smem_uniform.kNumRanksPerLane) break;
-                    num_actives_in_lane += (remaining[i] > 0);
-                    if (remaining[i] > 0)
-                        min_in_lane = constexpr_min(min_in_lane, remaining[i]);
-                }
-                const uint32_t num_active_ranks = warp_reduce_sum(num_actives_in_lane);
-                const uint32_t length = warp_reduce_min(min_in_lane);
-                const uint32_t num_round_tokens = length * num_active_ranks;
-                if constexpr (kSpinTrap != 0) {
-                    if (clock64() - rank_sel_t0 > kSpinTrapCycles) {
-                        // a=expert b=token_in_expert c=slot d=num_active_ranks
-                        if (lane == 0)
-                            mega_spin_trap("pull_rank_select", cur_expert, token_idx_in_expert,
-                                           slot_idx, num_active_ranks, 0, 0);
-                        else
-                            while (true) __builtin_amdgcn_s_sleep(127);
-                    }
-                } else {
-                    (void)rank_sel_t0;
-                }
-                if (slot_idx < num_round_tokens) {
-                    const uint32_t slot_idx_in_round = slot_idx % num_active_ranks;
-                    uint32_t num_seen = 0;
-                    current_rank_in_expert_idx = 0;
+                for (uint32_t j = 0; j < 8; ++j)
+                    end_ticket += constexpr_min(c, static_cast<uint32_t>(
+                        __builtin_amdgcn_readlane(c, j)));
+                const bool active = token_idx_in_expert < end_ticket;
+                const uint32_t mask = static_cast<uint32_t>(__ballot(active));
+                const uint32_t width = __popc(mask);
+                // Each inactive rank has contributed exactly c_j tickets.
+                const uint32_t retired = active ? 0u : c;
+                uint32_t used = 0;
+                #pragma unroll
+                for (uint32_t j = 0; j < 8; ++j)
+                    used += static_cast<uint32_t>(__builtin_amdgcn_readlane(retired, j));
+                const uint32_t rest = token_idx_in_expert - used;
+                token_idx_in_rank = rest / width;
+                const uint32_t wanted = rest - token_idx_in_rank * width;
+                const uint32_t pos = __popc(mask & ((1u << (lane & 7u)) - 1u));
+                const uint32_t chosen = static_cast<uint32_t>(__ballot(active && pos == wanted));
+                current_rank_in_expert_idx = __ffs(chosen) - 1;
+            } else {
+                while (true) {
+                    uint32_t num_actives_in_lane = 0;
+                    uint32_t min_in_lane = 0xffffffff;
                     #pragma unroll
                     for (uint32_t i = 0; i < kMaxRanksPerLane; ++i) {
                         if (i >= smem_uniform.kNumRanksPerLane) break;
-                        const uint64_t mask = __ballot(remaining[i] > 0);
-                        const uint32_t mask32 = static_cast<uint32_t>(mask >> (i * 64));
-                        const uint32_t num_active_lanes = __popc(mask32);
-                        if (slot_idx_in_round >= num_seen && slot_idx_in_round < num_seen + num_active_lanes) {
-                            uint32_t m = mask32;
-                            for (uint32_t s = 0; s < slot_idx_in_round - num_seen; ++s)
-                                m &= ~(1u << (__ffs(m) - 1));
-                            current_rank_in_expert_idx = i * 64 + (__ffs(m) - 1);
-                        }
-                        num_seen += num_active_lanes;
+                        num_actives_in_lane += (remaining[i] > 0);
+                        if (remaining[i] > 0)
+                            min_in_lane = constexpr_min(min_in_lane, remaining[i]);
                     }
-                    token_idx_in_rank = offset + (slot_idx / num_active_ranks);
-                    break;
-                }
-                slot_idx -= num_round_tokens;
-                offset += length;
-                #pragma unroll
-                for (uint32_t i = 0; i < kMaxRanksPerLane; ++i) {
-                    if (i >= smem_uniform.kNumRanksPerLane) break;
-                    remaining[i] -= constexpr_min(remaining[i], length);
+                    const uint32_t num_active_ranks = warp_reduce_sum(num_actives_in_lane);
+                    const uint32_t length = warp_reduce_min(min_in_lane);
+                    const uint32_t num_round_tokens = length * num_active_ranks;
+                    if constexpr (kSpinTrap != 0) {
+                        if (clock64() - rank_sel_t0 > kSpinTrapCycles) {
+                            // a=expert b=token_in_expert c=slot d=num_active_ranks
+                            if (lane == 0)
+                                mega_spin_trap("pull_rank_select", cur_expert, token_idx_in_expert,
+                                               slot_idx, num_active_ranks, 0, 0);
+                            else
+                                while (true) __builtin_amdgcn_s_sleep(127);
+                        }
+                    } else {
+                        (void)rank_sel_t0;
+                    }
+                    if (slot_idx < num_round_tokens) {
+                        const uint32_t slot_idx_in_round = slot_idx % num_active_ranks;
+                        uint32_t num_seen = 0;
+                        current_rank_in_expert_idx = 0;
+                        #pragma unroll
+                        for (uint32_t i = 0; i < kMaxRanksPerLane; ++i) {
+                            if (i >= smem_uniform.kNumRanksPerLane) break;
+                            // Each ballot already covers one independent group of 64 ranks.
+                            unsigned long long mask = __ballot(remaining[i] > 0);
+                            const uint32_t num_active_lanes = __popcll(mask);
+                            if (slot_idx_in_round >= num_seen && slot_idx_in_round < num_seen + num_active_lanes) {
+                                for (uint32_t s = 0; s < slot_idx_in_round - num_seen; ++s)
+                                    mask &= mask - 1;
+                                current_rank_in_expert_idx = i * 64 + (__ffsll(mask) - 1);
+                            }
+                            num_seen += num_active_lanes;
+                        }
+                        token_idx_in_rank = offset + (slot_idx / num_active_ranks);
+                        break;
+                    }
+                    slot_idx -= num_round_tokens;
+                    offset += length;
+                    #pragma unroll
+                    for (uint32_t i = 0; i < kMaxRanksPerLane; ++i) {
+                        if (i >= smem_uniform.kNumRanksPerLane) break;
+                        remaining[i] -= constexpr_min(remaining[i], length);
+                    }
                 }
             }
 
-            const uint32_t src_token_topk_idx = *workspace.get_src_token_topk_idx_ptr(
-                current_expert_idx, current_rank_in_expert_idx, token_idx_in_rank);
+            const uint32_t src_token_topk_idx = kPrefill ?
+                idx_base[static_cast<uint64_t>(cur_expert) * num_ranks * idx_stride +
+                         current_rank_in_expert_idx * idx_stride + token_idx_in_rank] :
+                *workspace.get_src_token_topk_idx_ptr(
+                    current_expert_idx, current_rank_in_expert_idx, token_idx_in_rank);
             const uint32_t src_token_idx = src_token_topk_idx / kNumTopk;
             const uint32_t src_topk_idx  = src_token_topk_idx % kNumTopk;
 
@@ -811,13 +844,9 @@ void mega_moe_wfp4a8_kernel_bm64(
                 remote_of(slices.input_sf_buffer.get_data_buffer<float>(src_token_idx)));
             const float* remote_weight_ptr = reinterpret_cast<const float*>(
                 remote_of(slices.input_topk_weights_buffer.get_data_buffer<float>(0) + src_token_topk_idx));
-            // KA-W4A8-PULL-DEFER: the previous token's release goes here. The
-            // empty asm consumes the index first, so its wait (which also
-            // drains the previous token's stores) lands before the atomic.
-            // Without it the compiler sinks the index use past the lane-0
-            // branch and waits there with vmcnt(0), which also pays the
-            // atomic's round trip before the payload loads issue.
-            asm volatile("" ::"v"(src_token_topk_idx));
+            // Consume the index before the lane-0 arrival atomic so that a
+            // compiler-generated index wait cannot also serialize the atomic.
+            asm volatile("" :: "v"(src_token_topk_idx));
             release_pending();
             #pragma unroll
             for (uint32_t k = 0; k < kPullIters; ++k) {
@@ -845,6 +874,19 @@ void mega_moe_wfp4a8_kernel_bm64(
                 pend_buf[k] = buf[k];
                 pend_dst[k] = dst[k];
             }
+            if constexpr (matrix_pull) {
+                // M128 and M144 both take K8 order. A non-initial final
+                // 1..16 rows belong to the preceding merged ticket.
+                const uint32_t total = rows_in_expert;
+                const uint32_t left = total - (token_idx_in_expert / 128) * 128;
+                pending_matrix = left > 80 ||
+                    (token_idx_in_expert >= 128 && left <= kPairedTailRows);
+                if constexpr (kFoldRows) {
+                    const uint32_t d = wfp4a8_fold_width(total);
+                    if (d != 0u || wfp4a8_ten_count(total) != 0u)
+                        pending_matrix = true;
+                }
+            }
             pend_sf = sf_val;
             pend_w = w_val;
             pend_block = pool_block_idx;
@@ -862,32 +904,46 @@ void mega_moe_wfp4a8_kernel_bm64(
         }
     };
 
-    // E/P are runtime knobs: one kernel instance covers every split.
+    // Every admitted CTA helps with the prefix (the full range for P=0).
+    // Logical CTA 0 can drain the entire suffix even if no other CTA enters.
     const uint32_t epr_u = static_cast<uint32_t>(num_experts_per_rank);
     const uint32_t pull_ctas_u = static_cast<uint32_t>(pull_ctas);
-    if (pull_ctas_u == 0) {
-        // Legacy full pull: every wave walks the whole expert range.
-        run_pull(0, epr_u, num_ctas * kNumTotalWarps);
-    } else {
-        // Pre-pull: every wave pulls experts [0, min(E, epr)). The pull group
-        // (sm_idx < P) then continues with [min(E, epr), epr) at stride 4P.
-        const uint32_t e_u = static_cast<uint32_t>(prepull_experts);
-        const uint32_t seg1_end = (e_u < epr_u) ? e_u : epr_u;
-        run_pull(0, seg1_end, num_ctas * kNumTotalWarps);
-        if (sm_idx < pull_ctas_u)
-            run_pull(seg1_end, epr_u, pull_ctas_u * kNumTotalWarps);
+    const uint32_t split = pull_ctas_u == 0 ? epr_u
+        : constexpr_min(static_cast<uint32_t>(prepull_experts), epr_u);
+    run_pull(0, split, &control.progress->pull_next[0]);
+    // With two CTAs per CU, corresponding blocks in the two grid halves
+    // usually share a CU. Use this placement only as a scheduling hint.
+    // Logical CTA 0 is admitted and can drain both Pull and L1 by itself.
+    const uint32_t half_grid = num_ctas / 2u;
+    const bool front_worker = sm_idx < half_grid && (sm_idx & 1u) == 0;
+    const bool split_roles = kPrefill && !kWatchdog && num_ranks == 8 &&
+        num_tokens == num_max_tokens_per_rank &&
+        (num_tokens == 2048 || num_tokens == 4096 || num_tokens == 8192) &&
+        (num_ctas % 2u == 0) && pull_ctas_u != 0 && pull_ctas_u < half_grid;
+    const bool suffix_pull = split_roles
+        ? logical_id == 0 || (sm_idx >= half_grid && sm_idx - half_grid + 1u < pull_ctas_u)
+        : logical_id < pull_ctas_u;
+    if (suffix_pull && split < epr_u)
+        run_pull(split, epr_u, &control.progress->pull_next[1]);
+
+    // The rest of the suffix producers can move directly to L2.
+    __shared__ uint32_t run_l1;
+    if constexpr (kPairM) {
+        if (thread_idx == 0) {
+            if (split_roles) {
+                run_l1 = !suffix_pull || logical_id == 0;
+            } else {
+                run_l1 = logical_id >= pull_ctas_u ||
+                    (logical_id == 0 && __hip_atomic_load(&control.progress->entry_id,
+                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) <= pull_ctas_u);
+            }
+        }
     }
 
-    // This block's pull is done. Other blocks may still be pulling.
-    // l1_arrival_count is the per-tile wait; there is no grid_sync here.
+    // L1 waits for its own input rows via l1_arrival_count.
     __syncthreads();
 
-    // KA-W4A8-L1-PREPULL: pull-group CTAs (sm_idx < P) skip L1 and go straight
-    // to L2. All other CTAs claim L1 tiles from the global ticket; L1 and L2
-    // are fully preemptive, so there is no static sm_idx - P stride partition.
-    const bool is_pull_block = (pull_ctas_u > 0) && (sm_idx < pull_ctas_u);
-    uint32_t gemm_slot = 0;
-    w4a8_stamp_span(block_span, time_on, thread_idx, sm_idx, &W4A8BlockSpan::t_l1_enter);
+    w4a8_stamp_span(block_span, thread_idx, sm_idx, &W4A8BlockSpan::t_l1_enter);
     // KA-W4A8-FULL-PREEMPT: L1 work units are claimed from a global ticket
     // (not a static `block_idx += kL1Stride` walk); the same applies to L2.
     auto run_l1_tile = [&](uint32_t expert_idx,
@@ -897,25 +953,32 @@ void mega_moe_wfp4a8_kernel_bm64(
             // KA-W4A8-L1-NGROUP: n_grp 是 L1 工作单元号（kL1NGroup 个 n_blk）。
             // kL1NGroup == 1 时它就是 n_blk，路径与改前逐条相同。
             const uint32_t n_blk = n_grp * kL1NGroup;
-            const uint32_t valid_m = [&] {
+            const uint32_t default_m = [&] {
                 if constexpr (kPairM)
                     return __builtin_amdgcn_readfirstlane(
                         scheduler.template get_valid_paired_m<kPairedTailRows>());
                 else
                     return scheduler.get_valid_m();
             }();
+            const uint32_t expert_rows = kFoldRows
+                ? __builtin_amdgcn_readfirstlane(scheduler.current_num_tokens) : 0u;
+            const Wfp4a8FoldTile folded = kFoldRows
+                ? wfp4a8_fold_tile(expert_rows, m_blk, default_m)
+                : Wfp4a8FoldTile{default_m, 0u};
+            const uint32_t valid_m = folded.valid;
             if constexpr (kPairM) {
                 if (valid_m == 0) return;
             }
+            // Physical data rows and logical L2 ready masks are different
+            // coordinate spaces. Both GEMMs use the same contiguous data rows.
             const uint32_t pool_block_idx = scheduler.get_current_pool_block_offset() + m_blk;
-            const uint32_t m_idx = pool_block_idx * BLOCK_M;
+            const uint32_t m_idx = pool_block_idx * BLOCK_M + folded.bias;
 
-            // KA-W4A8-BLOCK-TIMER: t_sched is when this block takes the tile.
-            const uint64_t t_sched = time_on ? clock64() : 0;
             watchdog_mark<kWatchdog>(watchdog, 20, expert_idx, m_blk, n_blk);
             // ============ L1 GEMM ============
             if (epilogue_warp_idx == 0 && lane == 0) {
-                volatile const uint32_t* vptr = (control.l1_arrival + pool_block_idx);
+                const uint32_t pull_block_idx = kFoldRows ? m_idx / BLOCK_M : pool_block_idx;
+                volatile const uint32_t* vptr = (control.l1_arrival + pull_block_idx);
                 const uint32_t expected = valid_m < BLOCK_M ? valid_m : BLOCK_M;
                 watchdog_mark<kWatchdog>(watchdog, 5, expert_idx, m_blk, pool_block_idx, vptr, expected);
                 long long t0 = 0;
@@ -947,7 +1010,12 @@ void mega_moe_wfp4a8_kernel_bm64(
                         }
                     }
                     if (valid_m > 2 * BLOCK_M) {
-                        const uint32_t expected_third = valid_m - 2 * BLOCK_M;
+                        // Pull counts the entire last physical block, which
+                        // may also contain rows of the next folded tile.
+                        const uint32_t expected_third = kFoldRows
+                            ? constexpr_min(BLOCK_M, expert_rows -
+                                (m_blk + (folded.bias / BLOCK_M) + 2u) * BLOCK_M)
+                            : valid_m - 2 * BLOCK_M;
                         watchdog_mark<kWatchdog>(watchdog, 5, expert_idx, m_blk,
                             pool_block_idx + 2, vptr + 2, expected_third);
                         while (__hip_atomic_load(vptr + 2, __ATOMIC_ACQUIRE,
@@ -959,17 +1027,9 @@ void mega_moe_wfp4a8_kernel_bm64(
                 watchdog_mark<kWatchdog>(watchdog, 20, expert_idx, m_blk, n_blk);
             }
             __syncthreads();
-            const uint64_t t_ready = time_on ? clock64() : 0;
 
             if (valid_m == 0) {
                 __syncthreads();
-                if (time_on && thread_idx == 0) {
-                    w4a8_store_gemm_time(
-                        gemm_time, gemm_time_cap, sm_idx, gemm_slot,
-                        1u, expert_idx, m_blk, n_blk, 0,
-                        t_ready - t_sched, 0);
-                }
-                gemm_slot += 1;
                 return;
             }
 
@@ -986,7 +1046,7 @@ void mega_moe_wfp4a8_kernel_bm64(
             const float* matrixB_scale = l1_weights_scale + expert_idx * L1_SHAPE_N
                 + n_blk * BLOCK_N;
             // KA-W4A8-BM64-FUSED-PHASE: SiLU and the 256-column group quant
-            // run on C_reg. The arrival bit means this tile's int8 and scale
+            // run on C_reg. The arrival bit means this tile's FP8 and scale
             // are visible, not that l1_output bf16 was stored.
             int8_t* y_i8 = slices.l2_token_buffer.get_data_buffer<int8_t>(m_idx);
             float* y_sf = slices.l2_sf_buffer.get_data_buffer<float>(m_idx);
@@ -998,7 +1058,7 @@ void mega_moe_wfp4a8_kernel_bm64(
             // asm volatile("s_setprio 3");
 
             if constexpr (kPairM) {
-                wfp4a8::w8::l1<kFastFp4Activation>(
+                wfp4a8::w8::l1<kFastFp4Activation, kCapacityBucket>(
                     reinterpret_cast<const int8_t*>(matrixA), reinterpret_cast<const int8_t*>(matrixB),
                     matrixA_scale, matrixB_scale, valid_m, y_i8, y_sf, n_blk, smem_w4a8_a_lds,
                     activation_clamp, fast_math);
@@ -1044,14 +1104,6 @@ void mega_moe_wfp4a8_kernel_bm64(
             // Signal L1 arrival (store-release, system scope)
             // asm volatile("s_setprio 1");
             __syncthreads();
-            const uint64_t t_gemm = time_on ? clock64() : 0;
-            if (time_on && thread_idx == 0) {
-                w4a8_store_gemm_time(
-                    gemm_time, gemm_time_cap, sm_idx, gemm_slot,
-                    1u, expert_idx, m_blk, n_blk, valid_m,
-                    t_ready - t_sched, t_gemm - t_ready);
-            }
-            gemm_slot += 1;
             if (epilogue_warp_idx == 0 && lane == 0) {
                 // KA-W4A8-L1-NGROUP: 一次 OR 上本组覆盖的 kL1NGroup 位，读方永远
                 // 看不到「组内只写了一半」的中间态，所以 L2 的「等 kNumL1BlockNs 位
@@ -1063,7 +1115,7 @@ void mega_moe_wfp4a8_kernel_bm64(
                 __hip_atomic_fetch_or(
                     reinterpret_cast<uint64_t*>((control.l2_mask + pool_block_idx)),
                     (kMaskBits << n_blk), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-                if constexpr (kPairM) {
+                if constexpr (kPairM && !kFoldMask) {
                     if (valid_m > BLOCK_M)
                         __hip_atomic_fetch_or(control.l2_mask + pool_block_idx + 1,
                             (kMaskBits << n_blk), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -1073,7 +1125,7 @@ void mega_moe_wfp4a8_kernel_bm64(
                 }
             }
     };
-    if (!is_pull_block) {
+    if (!kPairM || run_l1) {
         __shared__ uint32_t smem_l1_total;
         __shared__ uint32_t smem_l1_ticket;
         __shared__ uint32_t smem_l1_take;
@@ -1082,6 +1134,9 @@ void mega_moe_wfp4a8_kernel_bm64(
             if (lane == 0) smem_l1_total = total;
         }
         __syncthreads();
+        // Give one quarter of the grid an early start on L2 without
+        // changing the order or the release of any outstanding L1 work.
+        const bool allow_early_l2 = split_roles && logical_id != 0 && front_worker;
         uint32_t* l1_ticket_ptr = control.l1_ticket;
         while (true) {
             if (warp_idx == 0 && lane == 0) {
@@ -1102,15 +1157,75 @@ void mega_moe_wfp4a8_kernel_bm64(
                 else
                     run_l1_tile(expert_idx, 0u, m_blk, n_grp);
             }
+            // Finish the claimed tile before switching queues. All waves
+            // read the same ticket before the next claim can overwrite it.
+            const bool enter_l2 = allow_early_l2 && smem_l1_ticket >= smem_l1_total / 2u;
             __syncthreads();
+            if (enter_l2) break;
         }
-    }  // !is_pull_block
+    }
     __syncthreads();
-    w4a8_stamp_span(block_span, time_on, thread_idx, sm_idx, &W4A8BlockSpan::t_l1_exit);
+    w4a8_stamp_span(block_span, thread_idx, sm_idx, &W4A8BlockSpan::t_l1_exit);
 
-    // KA-W4A8-FULL-PREEMPT: this block has taken all L1 tickets. Enter L2
-    // without waiting for other blocks. The 12-bit mask is the data wait.
+    // Each L2 tile waits for its own L1 completion masks.
     // =====================================================================
+    // Only the automatic large EP8 W8 specialization uses two N segments.
+    // Each wave combines one 512-column panel at a time in the original
+    // TopK order, with FP32 accumulation and a single BF16 conversion.
+    constexpr bool kOverlap = kCapacityBucket == 8192 && (DG_W4A8_RUNTIME_OPT & 64) == 0;
+    constexpr uint32_t kFrontN = 7;
+    constexpr uint32_t kCombineStride = 4;
+    constexpr uint32_t kCombineBatch = 8;
+    static_assert(!kOverlap || (kPairM && kHidden == 5120 && BLOCK_N == 512));
+
+    auto combine_panel = [&](uint32_t token, const float* weights, int4* dst, uint32_t j) {
+        constexpr uint32_t kValues = sizeof(int4) / sizeof(hip_bfloat16);
+        const uint32_t offset = j * kWarpSizeLocal + lane;
+        float acc[kValues] = {};
+        #pragma unroll
+        for (uint32_t k = 0; k < kNumTopk; ++k) {
+            const auto* src = reinterpret_cast<const int4*>(
+                slices.combine_token_buffer.get_data_buffer(token, k));
+            int4 val = src[offset];
+            const auto* values = reinterpret_cast<const hip_bfloat16*>(&val);
+            #pragma unroll
+            for (uint32_t i = 0; i < kValues; ++i)
+                acc[i] += weights[k] * static_cast<float>(values[i]);
+        }
+        int4 out;
+        auto* values = reinterpret_cast<hip_bfloat16*>(&out);
+        #pragma unroll
+        for (uint32_t i = 0; i < kValues; ++i)
+            values[i] = hip_bfloat16(acc[i]);
+        dst[offset] = out;
+    };
+
+    // During L2 each eligible wave consumes at most one batch per back tile.
+    // After the existing rank barrier all waves drain any unfinished rows.
+    auto combine_front = [&]<bool Drain>() {
+        constexpr uint32_t batch = Drain ? 1 : kCombineBatch;
+        while (true) {
+            uint32_t start = 0;
+            if (lane == 0)
+                start = __hip_atomic_fetch_add(&control.progress->front_next, batch,
+                                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            start = __builtin_amdgcn_readfirstlane(start);
+            if (start >= static_cast<uint32_t>(num_tokens)) break;
+            const uint32_t end = constexpr_min(start + batch, static_cast<uint32_t>(num_tokens));
+            for (uint32_t token = start; token < end; ++token) {
+                float weights[kNumTopk];
+                #pragma unroll
+                for (uint32_t k = 0; k < kNumTopk; ++k)
+                    weights[k] = slices.input_topk_weights_buffer.get_data_buffer<float>(token)[k];
+                auto* dst = reinterpret_cast<int4*>(y + token * kHidden);
+                #pragma unroll 1
+                for (uint32_t j = 0; j < kFrontN; ++j)
+                    combine_panel(token, weights, dst, j);
+            }
+            if constexpr (!Drain) break;
+        }
+    };
+
     // ALL BLOCKS: L2 GEMM. Every L2 tile comes from the global L2 ticket.
     // =====================================================================
     {
@@ -1120,22 +1235,28 @@ void mega_moe_wfp4a8_kernel_bm64(
         auto run_l2_tile = [&](uint32_t expert_idx,
                                uint32_t num_k_blocks,
                                uint32_t m_blk, uint32_t n_blk) {
-            const uint32_t valid_m = [&] {
+            const uint32_t default_m = [&] {
                 if constexpr (kPairM)
                     return __builtin_amdgcn_readfirstlane(
                         scheduler.template get_valid_paired_m<kPairedTailRows>());
                 else
                     return scheduler.get_valid_m();
             }();
+            const uint32_t expert_rows = kFoldRows
+                ? __builtin_amdgcn_readfirstlane(scheduler.current_num_tokens) : 0u;
+            const Wfp4a8FoldTile folded = kFoldRows
+                ? wfp4a8_fold_tile(expert_rows, m_blk, default_m)
+                : Wfp4a8FoldTile{default_m, 0u};
+            const uint32_t valid_m = folded.valid;
             if constexpr (kPairM) {
                 if (valid_m == 0) return;
             }
+            // Physical data rows and logical L2 ready masks are different
+            // coordinate spaces. Both GEMMs use the same contiguous data rows.
             const uint32_t pool_block_idx = scheduler.get_current_pool_block_offset() + m_blk;
-            const uint32_t m_idx = pool_block_idx * BLOCK_M;
+            const uint32_t m_idx = pool_block_idx * BLOCK_M + folded.bias;
             (void)num_k_blocks;
 
-            // KA-W4A8-BLOCK-TIMER: same split as L1. Signal is the 12-bit mask.
-            const uint64_t t_sched = time_on ? clock64() : 0;
             watchdog_mark<kWatchdog>(watchdog, 30, expert_idx, m_blk, n_blk);
             // Wait until every L1 N tile of this M block has published its group.
             if (epilogue_warp_idx == 0 && lane == 0) {
@@ -1161,7 +1282,7 @@ void mega_moe_wfp4a8_kernel_bm64(
                     __builtin_amdgcn_s_sleep(0);
                     prof_snop_run<4>();  // KA-PROF-SNOP L2wait
                 }
-                if constexpr (kPairM) {
+                if constexpr (kPairM && !kFoldMask) {
                     if (valid_m > BLOCK_M) {
                         watchdog_mark<kWatchdog>(watchdog, 6, expert_idx, m_blk,
                             pool_block_idx + 1, vptr + 1, expected);
@@ -1182,17 +1303,9 @@ void mega_moe_wfp4a8_kernel_bm64(
                 watchdog_mark<kWatchdog>(watchdog, 30, expert_idx, m_blk, n_blk);
             }
             __syncthreads();
-            const uint64_t t_ready = time_on ? clock64() : 0;
 
             if (valid_m == 0) {
                 __syncthreads();
-                if (time_on && thread_idx == 0) {
-                    w4a8_store_gemm_time(
-                        gemm_time, gemm_time_cap, sm_idx, gemm_slot,
-                        2u, expert_idx, m_blk, n_blk, 0,
-                        t_ready - t_sched, 0);
-                }
-                gemm_slot += 1;
                 return;
             }
 
@@ -1203,12 +1316,15 @@ void mega_moe_wfp4a8_kernel_bm64(
             // metadata latency; the scatter afterwards is a pure LDS read plus
             // the 16 B P2P store. Descriptors carry the n_blk segment offset so
             // the scatter loop needs no per-row address math at all.
-            if (thread_idx < valid_m) {
-                const auto& meta = *workspace.get_token_src_metadata_ptr(m_idx + thread_idx);
+            uint32_t meta_row = thread_idx;
+            if constexpr (kPrefill)
+                asm volatile("" : "+v"(meta_row) :: "memory");
+            if (meta_row < valid_m) {
+                const auto& meta = *workspace.get_token_src_metadata_ptr(m_idx + meta_row);
                 uint8_t* dst = static_cast<uint8_t*>(
                     sym_map(slices.combine_token_buffer.get_data_buffer(meta.token_idx, meta.topk_idx),
                             meta.rank_idx));
-                smem_l2_desc[thread_idx] = reinterpret_cast<uint64_t>(
+                smem_l2_desc[meta_row] = reinterpret_cast<uint64_t>(
                     dst + static_cast<uint64_t>(n_blk) * (BLOCK_N * sizeof(hip_bfloat16)));
             }
             asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
@@ -1232,7 +1348,7 @@ void mega_moe_wfp4a8_kernel_bm64(
 
             // KA-W4A8-L1-NGROUP: GROUP_SIZE 必须等于 L1 的量化组宽 kGroupK。
             if constexpr (kPairM) {
-                wfp4a8::w8::l2(
+                wfp4a8::w8::l2<kCapacityBucket>(
                     reinterpret_cast<const int8_t*>(matrixA), reinterpret_cast<const int8_t*>(matrixB),
                     matrixA_scale, matrixB_scale, valid_m, smem_w4a8_a_lds, smem_group_scale,
                     smem_l2_desc);
@@ -1251,17 +1367,13 @@ void mega_moe_wfp4a8_kernel_bm64(
                     smem_w4a8_a_lds, smem_group_scale, smem_l2_desc);
             }
 
-            // asm volatile("s_setprio 1");
-            __syncthreads();
-            const uint64_t t_gemm = time_on ? clock64() : 0;
-            if (time_on && thread_idx == 0) {
-                w4a8_store_gemm_time(
-                    gemm_time, gemm_time_cap, sm_idx, gemm_slot,
-                    2u, expert_idx, m_blk, n_blk, valid_m,
-                    t_ready - t_sched, t_gemm - t_ready);
+            // For the large W8 bucket the ticket-loop barrier below already
+            // protects LDS descriptors until all waves finish direct scatter.
+            if constexpr (kCapacityBucket == 8192) {
+                static_assert(kPairM && kScatterToCombine);
+            } else {
+                __syncthreads();
             }
-            gemm_slot += 1;
-
             if constexpr (kScatterToCombine)
                 return;
 
@@ -1316,115 +1428,132 @@ void mega_moe_wfp4a8_kernel_bm64(
         }
         __syncthreads();
         const uint32_t l2_total = smem_tail_total;
-        uint32_t* ticket_ptr = control.l2_ticket;
+        const uint32_t first_count = (l2_total / Scheduler::kNumL2BlockNs) * kFrontN;
+        // Claiming a back ticket (including the first out-of-range ticket)
+        // closes this CTA's front segment. Count completed tiles, never CTA
+        // arrivals. The final publisher has observed all front scatter writes.
+        uint32_t front_completed = 0;
+        auto publish_front = [&] {
+            __threadfence_system();
+            __syncthreads();
+            if (thread_idx == 0) {
+                const uint32_t old = __hip_atomic_fetch_add(&control.progress->front_done,
+                    front_completed, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                if (old + front_completed == first_count) {
+                    const uint64_t tag = (mailbox->device_epoch << 4) | kFrontN;
+                    __hip_atomic_store(&mailbox->front_tag, tag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                }
+            }
+            front_completed = 0;
+        };
+
+        // Probe once per eligible back tile. A lagging peer, mixed token
+        // counts or different segment widths can only defer this work to
+        // the final drain. Never wait for a front tag or an unadmitted CTA.
+        auto try_combine_front = [&] {
+            bool ready = false;
+            if (warp_idx == 0) {
+                const uint32_t observed = __hip_atomic_load(&control.progress->front_ready,
+                    __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                if (!__builtin_amdgcn_readfirstlane(observed)) {
+                    bool match = true;
+                    if (lane < static_cast<uint32_t>(num_ranks)) {
+                        const uint64_t epoch = mailbox->device_epoch;
+                        const uint64_t expected = (epoch << 4) | kFrontN;
+                        auto* ptr = reinterpret_cast<uint64_t*>(sym_map(&mailbox->front_tag, lane));
+                        match = (epoch >> 60) == 0 &&
+                            __hip_atomic_load(ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == expected;
+                    }
+                    ready = __ballot(!match) == 0;
+                }
+            }
+            __syncthreads();
+            if (thread_idx == 0 && ready)
+                __hip_atomic_exchange(&control.progress->front_ready, 1u,
+                                      __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+
+            // Each lane must acquire the publication before reading its data.
+            const uint32_t go = __hip_atomic_load(&control.progress->front_ready,
+                __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+            if (__ballot(go == 0u) == 0)
+                combine_front.template operator()<false>();
+        };
+
+        if constexpr (kOverlap) {
+            // Ranks that receive no tiles still publish their empty segment.
+            if (first_count == 0 && logical_id == 0) publish_front();
+        }
+        uint32_t* ticket_ptr = kPrefill ? nullptr : control.l2_ticket;
+        uint32_t completed = 0;
         while (true) {
             // One ticket per CTA; only warp 0 lane 0 may atomicAdd.
             if (warp_idx == 0 && lane == 0) {
+                // Reload the pointer from LDS at claim time on the high-register path.
+                if constexpr (kPrefill)
+                    ticket_ptr = static_cast<const volatile ControlPointers&>(control).l2_ticket;
                 const uint32_t ticket = __hip_atomic_fetch_add(
                     ticket_ptr, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
                 smem_ticket = ticket;
                 smem_take = ticket < l2_total ? 1u : 0u;
             }
             __syncthreads();
+            if constexpr (kOverlap) {
+                if (front_completed && smem_ticket >= first_count)
+                    publish_front();
+            }
             if (smem_take == 0u) break;
             uint32_t expert_idx = 0, m_blk = 0, n_blk = 0;
-            const bool got = scheduler.claim_l2_preempt_tile(
-                smem_ticket, 0, expert_idx, m_blk, n_blk);
+            const bool got = [&] {
+                if constexpr (kOverlap)
+                    return scheduler.template claim_l2_segmented_tile<kFrontN>(
+                        smem_ticket, first_count, expert_idx, m_blk, n_blk);
+                else
+                    return scheduler.claim_l2_preempt_tile(smem_ticket, 0, expert_idx, m_blk, n_blk);
+            }();
             if (got) {
                 if constexpr (kPairM)
                     run_l2_tile(__builtin_amdgcn_readfirstlane(expert_idx), 0u,
                         __builtin_amdgcn_readfirstlane(m_blk), __builtin_amdgcn_readfirstlane(n_blk));
                 else
                     run_l2_tile(expert_idx, 0u, m_blk, n_blk);
+                if constexpr (kOverlap) {
+                    if (smem_ticket < first_count)
+                        ++front_completed;
+                    else if (split_roles ? front_worker : logical_id % kCombineStride == 0)
+                        try_combine_front();
+                }
+                ++completed;
             }
             __syncthreads();
         }
-        __syncthreads();  // all blocks done with L2
-    }
-    w4a8_stamp_span(block_span, time_on, thread_idx, sm_idx, &W4A8BlockSpan::t_l2_exit);
 
-    // =====================================================================
-    // ALL BLOCKS: publish scatter -> cleanup -> CTA0 tag3 -> combine
-    // =====================================================================
-    // Every scatter writer publishes before joining CTA0. Tag3 below orders
-    // all peer scatter writes before local combine, so tag2 is unnecessary.
-    __threadfence_system();
-    __syncthreads();
-    grid_sync<kSpinTrap, kWatchdog>(
-        control.combine_grid_sync, num_ctas, watchdog);
-    __syncthreads();
-    // All local L1/L2 ticket consumers have exited. Initial allocation is zero.
-    if (sm_idx == 0 && thread_idx == 0) {
-        __hip_atomic_store(control.l1_ticket, 0u,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(control.l2_ticket, 0u,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-
-    // The first local join completes all scatter publication before tag3.
-    // On W8, overlap the peer rendezvous with cleanup of receiver-local fields.
-    // Neither tag3 nor its peer scatter readers depend on those fields.
-    if constexpr (kPairM) {
-        if (sm_idx == 0)
-            rank_barrier<kSpinTrap, kWatchdog>(signal_buffers, rank_idx, num_ranks,
-                                               kSplitAfterWorkspaceCleanBarrierTag, watchdog);
-    }
-
-    // Cleanup workspace
-    {
-        const uint32_t max_cleanup_iters = ceil_div_u32(
-            static_cast<uint32_t>(num_experts_per_rank), num_ctas);
-        uint32_t cleanup_pool_block_offset = 0;
-        // Pass 1: every wave must consume recv_sum before any wave clears it.
-        // Otherwise a late wave can see zero and skip its arrival/mask rows.
-        {
-            for (uint32_t iter = 0, i = sm_idx; iter < max_cleanup_iters; ++iter, i += num_ctas) {
-                if (i < static_cast<uint32_t>(num_experts_per_rank)) {
-                    const auto num_recv_tokens = static_cast<uint32_t>(
-                        *workspace.get_expert_recv_count_sum_ptr(i));
-                    const auto num_recv_m_blocks = ceil_div_u32(num_recv_tokens, BLOCK_M);
-                    cleanup_pool_block_offset = scheduler.get_pool_block_offset(i);
-
-                    for (uint32_t j = thread_idx; j < static_cast<uint32_t>(num_ranks); j += kNumThreads)
-                        *workspace.get_expert_recv_count_ptr(j, i) = 0;
-
-                    for (uint32_t j = thread_idx; j < num_recv_m_blocks; j += kNumThreads) {
-                        const uint32_t pb = cleanup_pool_block_offset + j;
-                        *(control.l1_arrival + pb) = 0;
-                        *(control.l2_mask + pb) = 0;
-                    }
-                }
-            }
+        // Count logical GEMM tiles only after all direct BF16 or staged
+        // HIPC scatter writes are system-visible. A claimed ticket is not a
+        // completion, and an M80/M144 ticket can cover several physical M64s.
+        if (completed) {
+            __threadfence_system();
+            __syncthreads();
+            if (thread_idx == 0)
+                __hip_atomic_fetch_add(&control.progress->l2_done, completed,
+                                       __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
         }
-        __syncthreads();
-        // Pass 2: clearing recv_sum cannot race any remaining per-wave read.
-        for (uint32_t iter = 0, i = sm_idx; iter < max_cleanup_iters; ++iter, i += num_ctas) {
-            if (i < static_cast<uint32_t>(num_experts_per_rank) && thread_idx == 0)
-                *workspace.get_expert_recv_count_sum_ptr(i) = 0;
-        }
-    }
-    __threadfence_system();
-    __syncthreads();
-    if constexpr (!kPairM) {
-        // The legacy path joins cleanup before its peer rendezvous.
-        grid_sync<kSpinTrap, kWatchdog>(
-            control.combine_grid_sync, num_ctas, watchdog);
-        __syncthreads();
-        if (sm_idx == 0)
+        w4a8_stamp_span(block_span, thread_idx, sm_idx, &W4A8BlockSpan::t_l2_exit);
+        if (logical_id == 0) {
+            wait_for_work(&control.progress->l2_done, l2_total);
             rank_barrier<kSpinTrap, kWatchdog>(signal_buffers, rank_idx, num_ranks,
-                                               kSplitAfterWorkspaceCleanBarrierTag, watchdog);
+                                               2 * workspace.slot + 1, watchdog);
+            __syncthreads();
+            __threadfence_system();
+            if (thread_idx == 0)
+                __hip_atomic_store(&control.progress->combine_ready, 1u,
+                                   __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        wait_for_work(&control.progress->combine_ready, 1);
     }
-    // All local cleanup and the peer rendezvous are complete after this join.
-    grid_sync<kSpinTrap, kWatchdog>(
-        control.combine_grid_sync, num_ctas, watchdog);
     watchdog_mark<kWatchdog>(watchdog, 40);
-    __syncthreads();
-    // Peers may remote-read send_count until tag3. Never clear it in pass 1.
-    if (sm_idx == 0) {
-        for (uint32_t i = thread_idx; i < workspace.num_experts; i += kNumThreads)
-            *workspace.get_expert_send_count_ptr(i) = 0;
-        __syncthreads();
-    }
+
+    if constexpr (kOverlap)
+        combine_front.template operator()<true>();
 
     // Combine: y[token] = sum_k(topk_weights[k] * combine[k, token, :])
     {
@@ -1433,9 +1562,13 @@ void mega_moe_wfp4a8_kernel_bm64(
         constexpr uint32_t kNumUint4PerLane = kNumChunkUint4 / kWarpSizeLocal;
         constexpr uint32_t kNumBF16PerUint4 = 16 / sizeof(hip_bfloat16);
 
-        for (int token_idx = sm_idx * kNumTotalWarps + static_cast<int>(warp_idx);
-             token_idx < num_tokens;
-             token_idx += num_ctas * static_cast<int>(kNumTotalWarps)) {
+        while (true) {
+            uint32_t token_idx = 0;
+            if (lane == 0)
+                token_idx = __hip_atomic_fetch_add(&control.progress->combine_next, 1u,
+                                                   __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            token_idx = __builtin_amdgcn_readfirstlane(token_idx);
+            if (token_idx >= static_cast<uint32_t>(num_tokens)) break;
 
             float weights[kNumTopk];
             #pragma unroll
@@ -1477,31 +1610,21 @@ void mega_moe_wfp4a8_kernel_bm64(
                     consume.template operator()<false>();consume.template operator()<true>();
                 }
             } else {
-            for (uint32_t j = 0; j < kNumUint4PerLane; ++j) {
-                float acc[kNumBF16PerUint4] = {};
-
-                #pragma unroll
-                for (uint32_t k = 0; k < kNumTopk; ++k) {
-                    const auto* src = reinterpret_cast<const int4*>(
-                        slices.combine_token_buffer.get_data_buffer(token_idx, k));
-                    int4 val = src[j * kWarpSizeLocal + lane];
-                    auto* bf16_vals = reinterpret_cast<const hip_bfloat16*>(&val);
-                    #pragma unroll
-                    for (uint32_t l = 0; l < kNumBF16PerUint4; ++l) {
-                        acc[l] += weights[k] * static_cast<float>(bf16_vals[l]);
-                    }
-                }
-
-                int4 out;
-                auto* out_bf16 = reinterpret_cast<hip_bfloat16*>(&out);
-                #pragma unroll
-                for (uint32_t l = 0; l < kNumBF16PerUint4; ++l) {
-                    out_bf16[l] = hip_bfloat16(acc[l]);
-                }
-                dst_base[j * kWarpSizeLocal + lane] = out;
-            }
+                for (uint32_t j = kOverlap ? kFrontN : 0; j < kNumUint4PerLane; ++j)
+                    combine_panel(token_idx, weights, dst_base, j);
             }
         }
+    }
+    // No CTA waits for another exit. Late entrants see exhausted queues
+    // until the next ordered prepare; only the last exit releases the slot.
+    __threadfence_system();
+    __syncthreads();
+    if (thread_idx == 0) {
+        const uint32_t prev = __hip_atomic_fetch_add(&control.progress->exited, 1u,
+                                                      __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (prev == num_ctas - 1)
+            __hip_atomic_store(&mailbox->retired_epoch, mailbox->device_epoch,
+                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
     watchdog_mark<kWatchdog>(watchdog, 50);
 }

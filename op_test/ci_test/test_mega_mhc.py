@@ -25,8 +25,8 @@ from mega_mhc_utils import (
 # 是否额外验证 CUDA Graph 路径；默认 False，测试全部走 eager 模式
 RUN_CUDA_GRAPH = False
 
-# deepgemm-das 的 mega_mhc kernel：main 与 reduce
-MHC_KERNELS = ('mega_mhc_main_kernel', 'mega_mhc_reduce_kernel')
+# 按前缀覆盖不同形状和架构的主核与归约核，不计入独立的 Fn 打包核。
+MHC_KERNELS = ('mega_mhc_main_', 'mega_mhc_reduce_')
 
 def enumerate_cases():
     sf_layout_list = ('col', 'extra')
@@ -446,6 +446,10 @@ def test_mega_mhc_performance() -> None:
         kernel_times = bench_kineto(lambda: run_mega_mhc(inputs, outputs),
                                     perf_kernels,
                                     suppress_kineto_output=True)
+        if any(t <= 0 for t in kernel_times):
+            raise RuntimeError(
+                f'Kineto 未采集到完整的 Mega-MHC 耗时: {mode}, {sf_layout}, '
+                f'T={num_tokens}, H={hidden}, {dict(zip(perf_kernels, kernel_times))}')
         kernel_t = sum(kernel_times)
         logical_inputs = [tensor for tensor in inputs.values() if isinstance(tensor, torch.Tensor)]
         logical_bytes = count_bytes(*logical_inputs, *actual.values())
@@ -458,19 +462,16 @@ def test_mega_mhc_performance() -> None:
             intermediate_io_bytes += 2 * num_tokens * (hidden * 2 + 4)
         bandwidth = logical_bytes / kernel_t / 1e9
         bandwidth_incl_scratch = (logical_bytes + intermediate_io_bytes) / kernel_t / 1e9
-        print("------------------------------------------------------")
-        print(f"test cases: mode: {mode} sf_layout: {sf_layout} tokens: {num_tokens} hidden: {hidden}")
-        print(f"latency: {kernel_t * 1e6:.2f} us")
-        print(f"bandwidth: {bandwidth:.2f} GB/s "
-              f"({bandwidth_incl_scratch:.2f} GB/s incl. Scratch I/O)")
-        print("------------------------------------------------------")
+        print(f' > {sf_layout:5} T={num_tokens:5}, H={hidden:4}: {kernel_t * 1e6:6.1f} us, '
+              f'{bandwidth:4.0f} GB/s '
+              f'({bandwidth_incl_scratch:4.0f} incl. Scratch I/O)')
         rows.append([
             mode, sf_layout, num_tokens, hidden,
-            f'{kernel_t * 1e6:.2f}', f'{bandwidth:.2f}', f'{bandwidth_incl_scratch:.2f}',
+            f'{kernel_t * 1e6:.4f}', f'{bandwidth:.4f}', f'{bandwidth_incl_scratch:.4f}',
         ])
     print()
 
-    csv_path = os.path.splitext(os.path.realpath(__file__))[0] + '.csv'
+    csv_path = os.path.join(os.getcwd(), 'test_mega_mhc.csv')
     with open(csv_path, 'w', newline='') as f:
         writer = csv.writer(f)
         writer.writerow([
@@ -478,7 +479,7 @@ def test_mega_mhc_performance() -> None:
             'latency(us)', 'bandwidth(GB/s)', 'bandwidth_incl_scratch(GB/s)',
         ])
         writer.writerows(rows)
-    print(f'saved {csv_path}')
+    print(f'Performance results saved to {csv_path}')
 
 
 if __name__ == '__main__':

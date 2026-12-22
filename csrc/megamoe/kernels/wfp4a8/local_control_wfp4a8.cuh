@@ -6,6 +6,20 @@
 #include "params_wfp4a8.h"
 
 namespace deep_gemm::mega::wfp4a8 {
+// Per-launch, GPU-local state. No phase counts CTA arrivals: a single
+// resident CTA may finish all work. Only retirement counts exits.
+struct Wfp4a8Progress {
+    uint32_t entry_id;
+    uint32_t dispatch_next, dispatch_done;
+    uint32_t pull_ready, pull_next[2];
+    uint32_t l2_done;
+    uint32_t combine_ready, combine_next;
+    uint32_t exited;
+    // Completed L2 tiles, peer readiness and token queue for the first N segment.
+    uint32_t front_done, front_ready, front_next;
+};
+static_assert(16 + sizeof(Wfp4a8Progress) <= 128, "keep local buffer offsets unchanged");
+
 // Only this GPU accesses these fields. Peer-visible workspace offsets stay
 // fixed; the BM64 control arrays are appended to regular hipMalloc memory.
 struct W4A8LocalControl {
@@ -20,7 +34,7 @@ struct W4A8LocalControl {
         return align_u64(mask_offset(n)+uint64_t(n)*sizeof(uint64_t),128);
     }
     __host__ __device__ static uint64_t num_bytes(uint32_t n) {
-        return align_u64(ticket_offset(n)+28,256);
+        return align_u64(ticket_offset(n) + 16 + sizeof(Wfp4a8Progress),256);
     }
     __host__ __device__ uint32_t* l1_arrival(uint32_t i=0) const {
         return reinterpret_cast<uint32_t*>(base)+i;
@@ -32,6 +46,8 @@ struct W4A8LocalControl {
         return reinterpret_cast<uint32_t*>(base+ticket_offset(blocks));
     }
     __host__ __device__ uint32_t* l1_ticket() const { return l2_ticket()+2; }
-    __host__ __device__ uint32_t* grid_sync(uint32_t i) const { return l2_ticket()+4+i; }
+    __host__ __device__ Wfp4a8Progress* progress() const {
+        return reinterpret_cast<Wfp4a8Progress*>(l2_ticket() + 4);
+    }
 };
 } // namespace deep_gemm::mega::wfp4a8

@@ -6,9 +6,8 @@
 // Workspace metadata layout for HCU MegaMoE.
 // Ported from SM90 layout/mega_moe.cuh:SM90Workspace (lines 210-318).
 //
-// Rank barriers use a separate uncached IPC signal buffer. Grid barriers
-// use packed arrival/epoch words, with the historical 24-byte reservation
-// retained so the following IPC fields keep their existing aligned offsets.
+// Rank barriers use a separate uncached IPC signal buffer. A persistent
+// mailbox occupies the original 24-byte grid counter reservation.
 
 #include <cstdint>
 #include <hip/hip_runtime.h>
@@ -17,18 +16,21 @@
 
 namespace deep_gemm::mega::wfp4a8 {
 
+struct Wfp4a8Mailbox {
+    uint64_t retired_epoch;  // published to all peers by the last CTA to exit
+    uint64_t device_epoch;   // advanced once per execution, including graph replay
+    uint64_t front_tag;      // (epoch << 4) | N512 count, single writer per epoch
+};
+static_assert(sizeof(Wfp4a8Mailbox) == 24);
+
 struct HCUMegaMoeWorkspace {
     void* base;
     uint32_t num_ranks, num_experts;
     uint32_t num_experts_per_rank;
     uint32_t num_max_tokens_per_rank;
     uint32_t num_max_recv_tokens_per_expert;
-    // num_max_pool_tokens removed 鈥?only used during construction, compute on-the-fly
     uint32_t num_max_pool_blocks;
-
-    // Three packed u32 counters; retain 24 bytes for buffer ABI compatibility.
-    static constexpr uint64_t kNumGridSyncBytes = 24;
-    static constexpr uint32_t kNumMaxGridSyncCounters = 3;
+    uint32_t slot = 0;
 
     __host__ __device__
     HCUMegaMoeWorkspace(void* base,
@@ -50,14 +52,13 @@ struct HCUMegaMoeWorkspace {
     uint64_t get_num_bytes() const {
         const uint32_t num_max_pool_tokens = num_max_pool_blocks * kMinCandidateBlockM;
         uint64_t n = 0;
-        n += kNumGridSyncBytes;                                                // grid sync counters
+        n += sizeof(Wfp4a8Mailbox);
         n += static_cast<uint64_t>(num_experts) * sizeof(uint64_t) * 2;        // expert send/recv count
         n += static_cast<uint64_t>(num_experts_per_rank) * sizeof(uint64_t);   // expert recv count sum
         n += align_u64(align_u32(num_max_pool_blocks, 2u), 4) * sizeof(uint32_t); // l1_arrival_count (aligned)
         n += static_cast<uint64_t>(num_max_pool_blocks) * sizeof(uint64_t);    // l2_arrival_mask
         n += static_cast<uint64_t>(num_max_pool_blocks) * sizeof(int32_t);     // l2_quant_done
-        n += static_cast<uint64_t>(num_experts_per_rank) * num_ranks *
-             num_max_recv_tokens_per_expert * sizeof(int);                      // src_token_topk_idx
+        n += 2 * index_slot_elements() * sizeof(uint32_t);                      // peer-written indices
         n += static_cast<uint64_t>(num_max_pool_tokens) * sizeof(TokenSrcMetadata); // token_src_metadata
         n = align_u64(n, 16);
         n += kWatchdogBytes; // host-readable progress records
@@ -70,16 +71,13 @@ struct HCUMegaMoeWorkspace {
         return static_cast<uint8_t*>(base) + get_num_bytes();
     }
 
-    // Each grid barrier uses one packed u32 (low16 count / high16 epoch).
-    template <uint32_t kIndex = 0>
-    __device__ uint32_t* get_grid_sync_count_ptr() const {
-        static_assert(kIndex < kNumMaxGridSyncCounters, "Grid sync index out of bounds");
-        return static_cast<uint32_t*>(base) + kIndex;
+    __host__ __device__ uint64_t index_slot_elements() const {
+        return static_cast<uint64_t>(num_experts) * num_max_recv_tokens_per_expert;
     }
 
     // Expert send count: [num_experts] uint64_t
     __device__ uint64_t* get_expert_send_count_ptr(const uint32_t expert_idx = 0) const {
-        return reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(base) + kNumGridSyncBytes) + expert_idx;
+        return reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(base) + sizeof(Wfp4a8Mailbox)) + expert_idx;
     }
 
     // Expert recv count: [num_ranks, num_experts_per_rank] uint64_t
@@ -112,12 +110,15 @@ struct HCUMegaMoeWorkspace {
         return reinterpret_cast<int32_t*>(base_ptr) + pool_block_idx;
     }
 
-    // Source token topk idx: [num_experts_per_rank, num_ranks, num_max_recv_tokens_per_expert] int
+    __device__ uint32_t* index_base() const {
+        return reinterpret_cast<uint32_t*>(get_l2_quant_done_ptr(num_max_pool_blocks));
+    }
+
+    // [slot, local expert, source rank, token within source]
     __device__ uint32_t* get_src_token_topk_idx_ptr(
         const uint32_t expert_idx = 0, const uint32_t rank_idx = 0, const uint32_t token_idx = 0) const {
-        const auto base_ptr = reinterpret_cast<uint32_t*>(get_l2_quant_done_ptr(num_max_pool_blocks));
-        return base_ptr +
-            expert_idx * (num_ranks * num_max_recv_tokens_per_expert) +
+        return index_base() + slot * index_slot_elements() +
+            static_cast<uint64_t>(expert_idx) * num_ranks * num_max_recv_tokens_per_expert +
             rank_idx * num_max_recv_tokens_per_expert + token_idx;
     }
 
@@ -128,9 +129,7 @@ struct HCUMegaMoeWorkspace {
 
     // Two independent uint32 ticket counters live in the last 16 bytes of the
     // workspace: [0] = L2 ticket, [2] = L1 ticket (the odd slots stay pad).
-    // Host allocation is zero, so the first launch starts at 0; block 0 clears
-    // both again after all local L1/L2 consumers exit. Kernel entry does not
-    // reset them. KA-W4A8-L2-PREEMPT / KA-W4A8-FULL-PREEMPT
+    // Prepare resets these before launching the fused kernel.
     __device__ uint32_t* get_l2_preempt_ticket_ptr() const {
         return reinterpret_cast<uint32_t*>(
             static_cast<uint8_t*>(base) + get_num_bytes() - 16);
@@ -145,7 +144,7 @@ struct HCUMegaMoeWorkspace {
     // Token source metadata: [num_max_pool_tokens] TokenSrcMetadata
     __device__ TokenSrcMetadata* get_token_src_metadata_ptr(const uint32_t pool_token_idx = 0) const {
         const auto base_ptr = reinterpret_cast<TokenSrcMetadata*>(
-            get_src_token_topk_idx_ptr(num_experts_per_rank));
+            index_base() + 2 * index_slot_elements());
         return base_ptr + pool_token_idx;
     }
 };

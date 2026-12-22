@@ -173,6 +173,85 @@ void mega_moe_preprocess_fp8_kernel(
     }
 }
 
+__device__ __forceinline__ uint32_t packed_max_bf16_bits(uint32_t a, uint32_t b) {
+    uint32_t maximum;
+    asm("v_pk_max_u16 %0, %1, %2" : "=v"(maximum) : "v"(a), "v"(b));
+    return maximum;
+}
+
+// A wave reads and retains one token. Maximum finite BF16 magnitude is ordered
+// by the sign-cleared encoding, so the common path converts only its maximum.
+template <int Threads, bool TopkIdxI64, bool TopkWeightsBf16>
+__global__ __launch_bounds__(Threads)
+void mega_moe_preprocess_fp8_wave(
+    const uint16_t* __restrict__ input, const void* __restrict__ topk_idx,
+    const void* __restrict__ topk_weights, uint8_t* __restrict__ output,
+    float* __restrict__ out_scale, int64_t* __restrict__ out_topk_idx,
+    float* __restrict__ out_topk_weights, int rows, int topk) {
+    constexpr int Hidden = 5120;
+    constexpr int Steps = Hidden / (64 * 8);
+    const int row = blockIdx.x * (Threads / 64) + threadIdx.x / 64;
+    if (row >= rows)
+        return;
+    const int lane = threadIdx.x % 64;
+    const int64_t row_base = static_cast<int64_t>(row) * Hidden;
+    if (lane < topk) {
+        stage_topk_route<TopkIdxI64, TopkWeightsBf16>(topk_idx, topk_weights,
+            out_topk_idx, out_topk_weights, static_cast<int64_t>(row) * topk + lane);
+    }
+
+    uint4 data[Steps];
+    uint32_t maximum = 0;
+    constexpr uint32_t Mask = 0x7fff7fffu;
+    #pragma unroll
+    for (int step = 0; step < Steps; ++step) {
+        const int column = (step * 64 + lane) * 8;
+        const auto x = *reinterpret_cast<const uint4*>(input + row_base + column);
+        data[step] = x;
+        const auto lo = packed_max_bf16_bits(x.x & Mask, x.y & Mask);
+        const auto hi = packed_max_bf16_bits(x.z & Mask, x.w & Mask);
+        maximum = packed_max_bf16_bits(maximum, packed_max_bf16_bits(lo, hi));
+    }
+
+    const uint32_t bits = max(maximum & 0xffffu, maximum >> 16);
+    float local_max = bf16_bits_to_float(static_cast<uint16_t>(bits));
+    if (bits > 0x7f80u) {
+        // Retain fmaxf semantics for NaNs as well as finite inputs.
+        local_max = 0.f;
+        #pragma unroll
+        for (int step = 0; step < Steps; ++step) {
+            const auto x = data[step];
+            const uint32_t pairs[4] = {x.x, x.y, x.z, x.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                local_max = fmaxf(local_max, fabsf(bf16_bits_to_float(static_cast<uint16_t>(pairs[i]))));
+                local_max = fmaxf(local_max, fabsf(bf16_bits_to_float(static_cast<uint16_t>(pairs[i] >> 16))));
+            }
+        }
+    }
+
+    float scale = fmaxf(wave_reduce_max_64(local_max), 1.e-4f) / 448.f;
+    // Consume the same rounded scale that the CTA path reads back from LDS.
+    asm volatile("" : "+v"(scale));
+    if (lane == 0)
+        out_scale[row] = scale;
+    const float inverse = 1.f / scale;
+    auto quantize_pack = [inverse](uint32_t lo, uint32_t hi) {
+        const float x0 = bf16_bits_to_float(static_cast<uint16_t>(lo)) * inverse;
+        const float x1 = bf16_bits_to_float(static_cast<uint16_t>(lo >> 16)) * inverse;
+        const float x2 = bf16_bits_to_float(static_cast<uint16_t>(hi)) * inverse;
+        const float x3 = bf16_bits_to_float(static_cast<uint16_t>(hi >> 16)) * inverse;
+        return wfp4a8_pack4_fp8(x0, x1, x2, x3);
+    };
+    #pragma unroll
+    for (int step = 0; step < Steps; ++step) {
+        const auto x = data[step];
+        const int column = (step * 64 + lane) * 8;
+        auto* destination = reinterpret_cast<uint2*>(output + row_base + column);
+        *destination = {quantize_pack(x.x, x.y), quantize_pack(x.z, x.w)};
+    }
+}
+
 static inline void launch_mega_moe_preprocess_fp8(
     const void* x_bf16,
     const void* topk_idx,
@@ -207,7 +286,14 @@ static inline void launch_mega_moe_preprocess_fp8(
 
 #define LAUNCH_PREPROCESS_FP8_TOPK(TOPK_I64, TOPK_W_BF16) \
     do { \
-        if (use_fixed) { \
+        if (use_fixed && rows >= 8192 && topk == 6) { \
+            constexpr int WaveThreads = 128; \
+            const dim3 wave_grid(std::max(1, (rows + 1) / 2)); \
+            hipLaunchKernelGGL((mega_moe_preprocess_fp8_wave<WaveThreads, TOPK_I64, TOPK_W_BF16>), \
+                wave_grid, dim3(WaveThreads), 0, stream, static_cast<const uint16_t*>(x_bf16), \
+                topk_idx, topk_weights, static_cast<uint8_t*>(out_fp8), out_scale, \
+                out_topk_idx, out_topk_weights, rows, topk); \
+        } else if (use_fixed) { \
             LAUNCH_PREPROCESS_FP8(kFixedThreads, true, TOPK_I64, TOPK_W_BF16); \
         } else { \
             LAUNCH_PREPROCESS_FP8(kThreads, false, TOPK_I64, TOPK_W_BF16); \

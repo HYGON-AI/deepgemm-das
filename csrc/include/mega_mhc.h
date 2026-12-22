@@ -3,63 +3,12 @@
 
 #pragma once
 
+#include <optional>
+
 #include <torch/extension.h>
 
 namespace deepgemm::mega_mhc {
 
-// 一次 mega_mhc 调用的 host 侧描述。
-// 这里只放裸指针和标量，目的是让本头文件也能被"持有 pybind 模块的非 HIP 编译单元"使用；
-// 各架构的源文件再把它翻译成自己的 device 参数结构体。
-struct MegaMhcLaunchArgs {
-  const void* x;
-  const void* residual;
-  const void* prev_mix;        // 空指针 => normal 模式
-  const void* post_mix;
-  const void* comb_mix;
-  const void* fn;
-  const void* mix_scales;
-  const void* mix_bases;
-  const void* rmsnorm_weight;
-  void* new_residual;
-  void* u_io;                  // [T,H] bf16：y_bf16，或替代它的暂存区
-  void* new_prev_mix;          // 空指针 => normal 模式
-  void* new_post_mix;
-  void* new_comb_mix;
-  void* y_fp8;                 // 可为空
-  void* y_gemm_sf;             // 可为空
-  void* y_routed_sf;           // 可为空
-  void* y_shared_sf;           // 可为空
-  void* partial;               // [T, num_slots, 32] fp32
-  void* arrive;                // [num_m_blocks] int32，已清零；split 模式下为空
-  void* fn_packed;             // [2][24][4H] bf16，每个 k 组内 hi4/lo4 交错
-  int pack_fn;                 // 1 = 启动 pack kernel；0 = fn_packed 已就绪
-  int64_t fn_half;             // 每一半的元素个数
-  bool fused;                  // true：单次 launch，用 last-arrival 做 epilogue
-  int num_tokens;
-  int hidden;
-  int num_splits;
-  int num_slots;
-  int gemm_sf_stride1;
-  int shared_sf_block_m;
-  int shared_sf_stride1;
-  int num_sinkhorn_iters;
-  float hc_norm_eps;
-  float hc_pre_eps;
-  float hc_post_scale;
-  float sinkhorn_eps;
-  float rmsnorm_eps;
-  float rmsnorm_scale;
-  bool is_shifted;
-  int flags;                   // bit0：请求输出 E4M3FN + SF
-  void* stream;
-};
-
-// 共享实现入口（定义在 csrc/arch/gfx936_gfx938_shared/mega_mhc.cu，编译进
-// gfx936 / gfx938 kernel 库；gfx92a 由 kernel_stubs_gfx92a.cpp 提供同名 stub）。
-void mega_mhc_launch(const MegaMhcLaunchArgs& args);
-void mega_mhc_pack_fn(const MegaMhcLaunchArgs& args);
-
-// 面向 pybind 的入口（host 侧检查 + workspace）。
 void mega_mhc(const torch::Tensor& x,
               const torch::Tensor& residual,
               const std::optional<torch::Tensor>& shifted_prev_mix,
@@ -89,16 +38,11 @@ void mega_mhc(const torch::Tensor& x,
               const std::optional<torch::Tensor>& fn_packed,
               const int& shared_sf_block_m);
 
-// 把 `fn` 一次性打包成 BF16 hi/lo 布局，供多次调用复用。
-//
-// 失效是**显式**的：返回的缓冲区与这批权重值绑定，`mega_mhc(..., fn_packed=...)`
-// 会原样消费它。这里没有隐藏缓存，也没有按 data_ptr 做的查找，
-// 所以权重变了就必须重新调用一次 prepare。
+// 打包投影权重供后续调用复用。fn 变化后需重新打包。
 torch::Tensor mega_mhc_prepare_fn(const torch::Tensor& fn);
 
 }  // namespace deepgemm::mega_mhc
 
-// 本算子的绑定定义，供统一扩展入口注册。
 #define MEGA_MHC_PYBIND \
     m.def("mega_mhc", &deepgemm::mega_mhc::mega_mhc, "mega_mhc (Mega mHC seam)", \
         py::arg("x"), \
