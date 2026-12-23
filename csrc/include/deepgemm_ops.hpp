@@ -308,7 +308,8 @@
         py::arg("q"), py::arg("q_sf"), py::arg("kv_cache"), py::arg("weights"), \
         py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"), \
         py::arg("max_context_len"), py::arg("table_block_size") = 64, \
-        py::arg("out") = std::nullopt, py::arg("rows_per_request") = 1);
+        py::arg("out") = std::nullopt, py::arg("rows_per_request") = 1, \
+        py::arg("out_dtype") = std::nullopt);
 
 #define PAGED_SPARSE_MQA_LOGITS_PYBIND \
     m.def("get_paged_sparse_mqa_logits_metadata", &deepgemm::get_paged_sparse_mqa_logits_metadata, \

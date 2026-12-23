@@ -520,6 +520,7 @@ __device__ __forceinline__ float head_sum(const floatx4* acc, const float (*w)[4
     return s;
 }
 
+template<typename OutT>
 struct Args {
     const uint8_t* q_fp4;
     const int* q_sf;
@@ -528,7 +529,7 @@ struct Args {
     const int* context_lens;
     const int* block_table;
     const int* schedule;
-    float* out;
+    OutT* out;
     int64_t kv_page_stride;
     int64_t w_stride;
     int64_t bt_stride;
@@ -542,8 +543,8 @@ struct Args {
 // Scores split `split` of the Rows consecutive rows from `first`, which share the
 // block-table row of `first`, for this wave's 64 positions. Each tile is loaded
 // and decoded once for all of them; row i stops writing at visible[i].
-template<int H, int TB, int Rows, bool SharedBf = false>
-__device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedBf>* q, int first, int split,
+template<int H, int TB, int Rows, typename OutT, bool SharedBf = false>
+__device__ __forceinline__ void score_split(const Args<OutT>& a, const RowQ<H, SharedBf>* q, int first, int split,
                                             const int* visible, int wave, int row, int group) {
     constexpr int HT = H / 16;
     const int base = split * kSplitKV + wave * (kTile * kTilesPerWave);
@@ -621,7 +622,7 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
                                 k8[k], q[i].f8[h][k], acc[h], false, false);
                     }
                     const float logit = head_sum<HT>(acc, q[i].w) * pow2(q[i].pq + static_cast<int>(common) - 127);
-                    if (group == 0 && t < visible[i]) a.out[(first+i)*a.out_stride+t] = logit;
+                    if (group == 0 && t < visible[i]) a.out[(first+i)*a.out_stride+t] = static_cast<OutT>(logit);
                 }
             }
             return;
@@ -674,7 +675,7 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
                                 k8[k], q[i].f8[h][k], acc[h], false, false);
                     }
                     const float logit = head_sum<HT>(acc, q[i].w) * pow2(q[i].pq + pk - 127);
-                    if (group == 0 && t < visible[i]) a.out[(first+i)*a.out_stride+t] = logit;
+                    if (group == 0 && t < visible[i]) a.out[(first+i)*a.out_stride+t] = static_cast<OutT>(logit);
                 }
             }
             return;
@@ -806,7 +807,7 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
                 logit = head_sum<HT>(acc, q[i].w);
                 if constexpr (Shift) logit = ldexpf(logit, -shift);
             }
-            if (group == 0 && t < visible[i]) a.out[(first + i) * a.out_stride + t] = logit;
+            if (group == 0 && t < visible[i]) a.out[(first + i) * a.out_stride + t] = static_cast<OutT>(logit);
         }
     }
     };
@@ -819,8 +820,8 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
 
 // First row of route `r`, and its row count: one row per route unpaired, else
 // up to two rows of one request, ceil(n / 2) routes per request of n rows.
-template<bool Pair>
-__device__ __forceinline__ int route_rows(const Args& a, int r, int& count) {
+template<bool Pair, typename OutT>
+__device__ __forceinline__ int route_rows(const Args<OutT>& a, int r, int& count) {
     if constexpr (!Pair) {
         count = 1;
         return r;
@@ -831,8 +832,8 @@ __device__ __forceinline__ int route_rows(const Args& a, int r, int& count) {
     }
 }
 
-template<int TB>
-__device__ __forceinline__ int visible_len(const Args& a, int row) {
+template<int TB, typename OutT>
+__device__ __forceinline__ int visible_len(const Args<OutT>& a, int row) {
     return min(min(a.context_lens[row], a.max_context_len), a.table_blocks * TB);
 }
 
@@ -842,8 +843,8 @@ constexpr int kQRows = Pair ? 2 : 1;
 
 // Scores splits [begin, stop) of route (first, count). `loaded` is the first row
 // held in q, so Q is reloaded only when the route changes.
-template<int H, int TB, bool Pair, bool SharedBf = false>
-__device__ __forceinline__ void score_route(const Args& a, RowQ<H, SharedBf> (&q)[kQRows<H, Pair>], int& loaded,
+template<int H, int TB, bool Pair, typename OutT, bool SharedBf = false>
+__device__ __forceinline__ void score_route(const Args<OutT>& a, RowQ<H, SharedBf> (&q)[kQRows<H, Pair>], int& loaded,
                                             int first, int count, int begin, int stop,
                                             const int (&visible)[2], int wave, int row, int group) {
     static_assert(!Pair || H <= 32, "paired rows need H <= 32");
@@ -865,9 +866,9 @@ __device__ __forceinline__ void score_route(const Args& a, RowQ<H, SharedBf> (&q
     }
 }
 
-template<int H, int TB, bool Pair>
+template<int H, int TB, bool Pair, typename OutT>
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
-__global__ void dg_fp4_paged_logits_persistent(const Args a) {
+__global__ void dg_fp4_paged_logits_persistent(const Args<OutT> a) {
     const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
     const int row = lane % 16, group = lane / 16;
     int r = a.schedule[blockIdx.x * 2], split = a.schedule[blockIdx.x * 2 + 1];
@@ -885,9 +886,9 @@ __global__ void dg_fp4_paged_logits_persistent(const Args a) {
     }
 }
 
-template<int H, int TB, bool Pair>
+template<int H, int TB, bool Pair, typename OutT>
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
-__global__ void dg_fp4_paged_logits_grid(const Args a) {
+__global__ void dg_fp4_paged_logits_grid(const Args<OutT> a) {
     const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
     const int row = lane % 16, group = lane / 16;
     const int split = blockIdx.x;
@@ -902,9 +903,9 @@ __global__ void dg_fp4_paged_logits_grid(const Args a) {
 
 // Keep both public schedule layouts. Paired routes own whole KV splits;
 // row routes divide their common splits by parity within each request.
-template<int H, bool PairedRoutes>
+template<int H, bool PairedRoutes, typename OutT>
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
-__global__ void dg_fp4_paged_logits_row_reuse(const Args a) {
+__global__ void dg_fp4_paged_logits_row_reuse(const Args<OutT> a) {
     __shared__ bf16x4 cached_bf[2][(H / 16) * 8 * 64];
     const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
     const int row = lane % 16, group = lane / 16;
@@ -970,9 +971,9 @@ __device__ __forceinline__ float head_sum_lds(const floatx4* acc, const float* w
 // Reuse one decoded KV tile across two groups of three queries (H=32).
 // Self-partitions contiguous split ranges across CTAs (SelfPartition=true) when batch/6 <= 256,
 // independent of host schedule_meta layout, or uses a 2D (split, req) grid for larger batches.
-template<bool SelfPartition>
+template<bool SelfPartition, typename OutT>
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
-__global__ void dg_fp4_paged_logits_req6_gfx938(const Args a) {
+__global__ void dg_fp4_paged_logits_req6_gfx938(const Args<OutT> a) {
 #if defined(__gfx938__)
     constexpr int H = 32, R = 6, HT = H / 16, C = 3, G = R / C;
     __shared__ float s_w[R][H];
@@ -1192,7 +1193,7 @@ __global__ void dg_fp4_paged_logits_req6_gfx938(const Args a) {
                 const int out_t = base + group * kTile + row;
 #pragma unroll
                 for (int i = 0; i < R; ++i) {
-                    if (out_t < visible[i]) a.out[(first + i) * a.out_stride + out_t] = my_logit[i];
+                    if (out_t < visible[i]) a.out[(first + i) * a.out_stride + out_t] = static_cast<OutT>(my_logit[i]);
                 }
                 continue;
             }
@@ -1226,7 +1227,7 @@ __global__ void dg_fp4_paged_logits_req6_gfx938(const Args a) {
                 const int out_t = base + group * kTile + row;
 #pragma unroll
                 for (int i = 0; i < R; ++i) {
-                    if (out_t < visible[i]) a.out[(first + i) * a.out_stride + out_t] = my_logit[i];
+                    if (out_t < visible[i]) a.out[(first + i) * a.out_stride + out_t] = static_cast<OutT>(my_logit[i]);
                 }
                 continue;
             }
@@ -1279,7 +1280,7 @@ __global__ void dg_fp4_paged_logits_req6_gfx938(const Args a) {
                         logit = head_sum_lds<HT>(acc, s_w[i], group);
                         if (shift > 0) logit = ldexpf(logit, -shift);
                     }
-                    if (group == 0 && t < visible[i]) a.out[qr * a.out_stride + t] = logit;
+                    if (group == 0 && t < visible[i]) a.out[qr * a.out_stride + t] = static_cast<OutT>(logit);
                 }
             }
         }
@@ -1287,106 +1288,14 @@ __global__ void dg_fp4_paged_logits_req6_gfx938(const Args a) {
 #endif
 }
 
-}  // namespace
-
-torch::Tensor paged_mqa_logits_fp4(
+template<typename OutT>
+torch::Tensor launch_fp4_logits(
     const torch::Tensor& q, const torch::Tensor& q_sf, const torch::Tensor& kv_cache,
     const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
     const std::optional<torch::Tensor>& schedule_meta, int64_t max_context_len,
-    int64_t table_block_size, std::optional<torch::Tensor> output, int64_t rows_per_request) {
-    TORCH_CHECK(q.is_cuda(), "paged_mqa_logits_fp4: q must be a CUDA/HIP tensor");
-    TORCH_CHECK((q.dim() == 4 && q.size(1) == 1) || q.dim() == 3,
-                "paged_mqa_logits_fp4: q must be [B,1,H,64] or [B,H,64] packed E2M1");
-    TORCH_CHECK(q.scalar_type() == at::kChar || q.scalar_type() == at::kByte,
-                "paged_mqa_logits_fp4: q must be int8/uint8 packed E2M1");
-    TORCH_CHECK(q.is_contiguous() && q.size(-1) == 64, "paged_mqa_logits_fp4: q must be contiguous with 64 bytes per head");
+    int64_t table_block_size, int64_t rows_per_request, torch::Tensor out) {
     const int64_t batch = q.size(0), heads = q.size(-2);
-    TORCH_CHECK(heads == 16 || heads == 32 || heads == 64, "paged_mqa_logits_fp4: heads must be 16, 32 or 64, got ", heads);
-    TORCH_CHECK(reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0, "paged_mqa_logits_fp4: q must be 16-byte aligned");
-    TORCH_CHECK(q_sf.device() == q.device() && q_sf.scalar_type() == at::kInt && q_sf.is_contiguous() &&
-                q_sf.numel() == batch * heads, "paged_mqa_logits_fp4: q_sf must be contiguous int32 [B,1,H]");
-    TORCH_CHECK(kv_cache.device() == q.device() && kv_cache.scalar_type() == at::kByte,
-                "paged_mqa_logits_fp4: kv_cache must be uint8 on q device");
-    if (kv_cache.dim() == 4) {
-        TORCH_CHECK(kv_cache.size(1) == kPageSlots && kv_cache.size(2) == 1 && kv_cache.size(3) == 68 &&
-                    kv_cache.stride(1) == 68 && kv_cache.stride(3) == 1,
-                    "paged_mqa_logits_fp4: kv_cache must be [pages,64,1,68] with packed pages");
-    } else {
-        TORCH_CHECK(kv_cache.dim() == 2 && kv_cache.size(1) == kPageSlots * 68 && kv_cache.stride(1) == 1,
-                    "paged_mqa_logits_fp4: kv_cache must be [pages,64,1,68] or [pages,4352]");
-    }
-    const int64_t kv_page_stride = kv_cache.stride(0);
-    TORCH_CHECK(kv_page_stride % 16 == 0 && reinterpret_cast<uintptr_t>(kv_cache.data_ptr()) % 16 == 0,
-                "paged_mqa_logits_fp4: kv_cache pages must be 16-byte aligned");
-    TORCH_CHECK(weights.device() == q.device() && weights.scalar_type() == at::kFloat && weights.dim() == 2 &&
-                weights.size(0) == batch && weights.size(1) == heads && weights.stride(1) == 1,
-                "paged_mqa_logits_fp4: weights must be FP32 [B,H] with contiguous heads");
-    TORCH_CHECK(context_lens.device() == q.device() && context_lens.scalar_type() == at::kInt &&
-                context_lens.is_contiguous() && context_lens.numel() == batch,
-                "paged_mqa_logits_fp4: context_lens must be contiguous int32 [B]");
-    TORCH_CHECK(block_table.device() == q.device() && block_table.scalar_type() == at::kInt &&
-                block_table.dim() == 2 && block_table.size(0) == batch && block_table.stride(1) == 1,
-                "paged_mqa_logits_fp4: block_table must be int32 [B,blocks] with contiguous blocks");
-    TORCH_CHECK(table_block_size == 8 || table_block_size == 64,
-                "paged_mqa_logits_fp4: table_block_size must be 8 or 64");
-    TORCH_CHECK(max_context_len >= 0 && max_context_len <= INT_MAX - kSplitKV,
-                "paged_mqa_logits_fp4: invalid max_context_len");
-    TORCH_CHECK(rows_per_request >= 1 && batch % rows_per_request == 0,
-                "paged_mqa_logits_fp4: rows_per_request must divide batch, got ", rows_per_request);
-    // Sparse (block 8) tables differ per row, so only the dense path pairs rows.
-    TORCH_CHECK(rows_per_request == 1 || (table_block_size == 64 && heads <= 32),
-                "paged_mqa_logits_fp4: rows_per_request > 1 needs table_block_size 64 and H <= 32");
-    TORCH_CHECK(batch <= 65535, "paged_mqa_logits_fp4: batch exceeds launch limits");
-    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(q.device());
-    enum class Fp4KernelMode { kAuto, kRowReuse, kBf8 };
-    auto read_mode = []() -> Fp4KernelMode {
-        const char* env = std::getenv("DG_FP4_PAGED_MQA_KERNEL");
-        if (!env || env[0] == '\0' || std::strcmp(env, "auto") == 0) return Fp4KernelMode::kAuto;
-        if (std::strcmp(env, "row_reuse") == 0 || std::strcmp(env, "lightop") == 0) return Fp4KernelMode::kRowReuse;
-        if (std::strcmp(env, "bf8") == 0 || std::strcmp(env, "native") == 0) return Fp4KernelMode::kBf8;
-        TORCH_CHECK(false, "Invalid DG_FP4_PAGED_MQA_KERNEL=", env, " (expected auto|row_reuse|bf8)");
-    };
-    const Fp4KernelMode dg_mode = read_mode();
-    const bool bf8_eligible =
-        table_block_size == 64 &&
-        rows_per_request == 1 &&
-        !output.has_value() &&
-        kv_cache.dim() == 4 && kv_cache.size(1) == 64 && kv_cache.size(2) == 1 && kv_cache.size(3) == 68 &&
-        q.dim() == 4 && q.size(1) == 1 && q.size(3) == 64 &&
-        q_sf.dim() == 3 && q_sf.size(1) == 1 &&
-        (q.size(2) == 16 || q.size(2) == 32 || q.size(2) == 64) &&
-        max_context_len >= 0 &&
-        context_lens.dim() == 1 && context_lens.numel() == q.size(0) &&
-        (dg_mode == Fp4KernelMode::kBf8 ||
-         (dg_mode == Fp4KernelMode::kAuto && max_context_len >= 4096 && q.size(0) <= 64));
-    if (bf8_eligible) {
-        auto dev_opt = try_get_fp4_device_info(q.device().index());
-        if (dev_opt.has_value() && dev_opt->is_gfx938) {
-            return fp8_fp4_paged_mqa_logits(
-                std::make_tuple(q, std::optional<torch::Tensor>(q_sf)),
-                kv_cache, weights, context_lens.view({q.size(0), 1}),
-                block_table, std::nullopt, max_context_len, std::nullopt, false);
-        }
-    }
-    if (dg_mode == Fp4KernelMode::kBf8) {
-        TORCH_CHECK(false, "DG_FP4_PAGED_MQA_KERNEL=bf8 requires gfx938, table_block_size=64, rows_per_request=1, out=None");
-    }
-
-
-    torch::Tensor out;
-    if (output.has_value()) {
-        out = *output;
-        TORCH_CHECK(out.device() == q.device() && out.scalar_type() == at::kFloat && out.dim() == 2 &&
-                    out.size(0) == batch && out.size(1) >= max_context_len && out.stride(1) == 1,
-                    "paged_mqa_logits_fp4: out must be FP32 [B,>=max_context_len] with contiguous columns");
-    } else {
-        // DeepGEMM aligns the row stride to the split and to 1 KB.
-        const int64_t aligned = (max_context_len + kSplitKV - 1) / kSplitKV * kSplitKV;
-        out = torch::empty({batch, aligned}, q.options().dtype(at::kFloat)).slice(1, 0, max_context_len);
-    }
-    if (batch == 0 || max_context_len == 0) return out;
-
-    Args a;
+    Args<OutT> a;
     a.q_fp4 = reinterpret_cast<const uint8_t*>(q.data_ptr());
     a.q_sf = q_sf.data_ptr<int>();
     a.kv = kv_cache.data_ptr<uint8_t>();
@@ -1394,8 +1303,8 @@ torch::Tensor paged_mqa_logits_fp4(
     a.context_lens = context_lens.data_ptr<int>();
     a.block_table = block_table.data_ptr<int>();
     a.schedule = nullptr;
-    a.out = out.data_ptr<float>();
-    a.kv_page_stride = kv_page_stride;
+    a.out = out.data_ptr<OutT>();
+    a.kv_page_stride = kv_cache.stride(0);
     a.w_stride = weights.stride(0);
     a.bt_stride = block_table.stride(0);
     a.out_stride = out.stride(0);
@@ -1495,6 +1404,120 @@ torch::Tensor paged_mqa_logits_fp4(
 #undef FP4_LAUNCH
     TORCH_CHECK(hipGetLastError() == hipSuccess, "paged_mqa_logits_fp4: launch failed");
     return out;
+}
+
+}  // namespace
+
+torch::Tensor paged_mqa_logits_fp4(
+    const torch::Tensor& q, const torch::Tensor& q_sf, const torch::Tensor& kv_cache,
+    const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
+    const std::optional<torch::Tensor>& schedule_meta, int64_t max_context_len,
+    int64_t table_block_size, std::optional<torch::Tensor> output, int64_t rows_per_request,
+    std::optional<at::ScalarType> out_dtype) {
+    TORCH_CHECK(q.is_cuda(), "paged_mqa_logits_fp4: q must be a CUDA/HIP tensor");
+    TORCH_CHECK((q.dim() == 4 && q.size(1) == 1) || q.dim() == 3,
+                "paged_mqa_logits_fp4: q must be [B,1,H,64] or [B,H,64] packed E2M1");
+    TORCH_CHECK(q.scalar_type() == at::kChar || q.scalar_type() == at::kByte,
+                "paged_mqa_logits_fp4: q must be int8/uint8 packed E2M1");
+    TORCH_CHECK(q.is_contiguous() && q.size(-1) == 64, "paged_mqa_logits_fp4: q must be contiguous with 64 bytes per head");
+    const int64_t batch = q.size(0), heads = q.size(-2);
+    TORCH_CHECK(heads == 16 || heads == 32 || heads == 64, "paged_mqa_logits_fp4: heads must be 16, 32 or 64, got ", heads);
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0, "paged_mqa_logits_fp4: q must be 16-byte aligned");
+    TORCH_CHECK(q_sf.device() == q.device() && q_sf.scalar_type() == at::kInt && q_sf.is_contiguous() &&
+                q_sf.numel() == batch * heads, "paged_mqa_logits_fp4: q_sf must be contiguous int32 [B,1,H]");
+    TORCH_CHECK(kv_cache.device() == q.device() && kv_cache.scalar_type() == at::kByte,
+                "paged_mqa_logits_fp4: kv_cache must be uint8 on q device");
+    if (kv_cache.dim() == 4) {
+        TORCH_CHECK(kv_cache.size(1) == kPageSlots && kv_cache.size(2) == 1 && kv_cache.size(3) == 68 &&
+                    kv_cache.stride(1) == 68 && kv_cache.stride(3) == 1,
+                    "paged_mqa_logits_fp4: kv_cache must be [pages,64,1,68] with packed pages");
+    } else {
+        TORCH_CHECK(kv_cache.dim() == 2 && kv_cache.size(1) == kPageSlots * 68 && kv_cache.stride(1) == 1,
+                    "paged_mqa_logits_fp4: kv_cache must be [pages,64,1,68] or [pages,4352]");
+    }
+    const int64_t kv_page_stride = kv_cache.stride(0);
+    TORCH_CHECK(kv_page_stride % 16 == 0 && reinterpret_cast<uintptr_t>(kv_cache.data_ptr()) % 16 == 0,
+                "paged_mqa_logits_fp4: kv_cache pages must be 16-byte aligned");
+    TORCH_CHECK(weights.device() == q.device() && weights.scalar_type() == at::kFloat && weights.dim() == 2 &&
+                weights.size(0) == batch && weights.size(1) == heads && weights.stride(1) == 1,
+                "paged_mqa_logits_fp4: weights must be FP32 [B,H] with contiguous heads");
+    TORCH_CHECK(context_lens.device() == q.device() && context_lens.scalar_type() == at::kInt &&
+                context_lens.is_contiguous() && context_lens.numel() == batch,
+                "paged_mqa_logits_fp4: context_lens must be contiguous int32 [B]");
+    TORCH_CHECK(block_table.device() == q.device() && block_table.scalar_type() == at::kInt &&
+                block_table.dim() == 2 && block_table.size(0) == batch && block_table.stride(1) == 1,
+                "paged_mqa_logits_fp4: block_table must be int32 [B,blocks] with contiguous blocks");
+    TORCH_CHECK(table_block_size == 8 || table_block_size == 64,
+                "paged_mqa_logits_fp4: table_block_size must be 8 or 64");
+    TORCH_CHECK(max_context_len >= 0 && max_context_len <= INT_MAX - kSplitKV,
+                "paged_mqa_logits_fp4: invalid max_context_len");
+    TORCH_CHECK(rows_per_request >= 1 && batch % rows_per_request == 0,
+                "paged_mqa_logits_fp4: rows_per_request must divide batch, got ", rows_per_request);
+    // Sparse (block 8) tables differ per row, so only the dense path pairs rows.
+    TORCH_CHECK(rows_per_request == 1 || (table_block_size == 64 && heads <= 32),
+                "paged_mqa_logits_fp4: rows_per_request > 1 needs table_block_size 64 and H <= 32");
+    TORCH_CHECK(batch <= 65535, "paged_mqa_logits_fp4: batch exceeds launch limits");
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(q.device());
+    enum class Fp4KernelMode { kAuto, kRowReuse, kBf8 };
+    auto read_mode = []() -> Fp4KernelMode {
+        const char* env = std::getenv("DG_FP4_PAGED_MQA_KERNEL");
+        if (!env || env[0] == '\0' || std::strcmp(env, "auto") == 0) return Fp4KernelMode::kAuto;
+        if (std::strcmp(env, "row_reuse") == 0 || std::strcmp(env, "lightop") == 0) return Fp4KernelMode::kRowReuse;
+        if (std::strcmp(env, "bf8") == 0 || std::strcmp(env, "native") == 0) return Fp4KernelMode::kBf8;
+        TORCH_CHECK(false, "Invalid DG_FP4_PAGED_MQA_KERNEL=", env, " (expected auto|row_reuse|bf8)");
+    };
+    const Fp4KernelMode dg_mode = read_mode();
+    const auto dtype = out_dtype.value_or(output ? output->scalar_type() : at::kFloat);
+    TORCH_CHECK(dtype == at::kFloat || dtype == at::kBFloat16,
+                "paged_mqa_logits_fp4: out_dtype must be torch.float32 or torch.bfloat16");
+    TORCH_CHECK(!output || output->scalar_type() == dtype,
+                "paged_mqa_logits_fp4: out dtype must match out_dtype");
+    TORCH_CHECK(dg_mode != Fp4KernelMode::kBf8 || dtype == at::kFloat,
+                "DG_FP4_PAGED_MQA_KERNEL=bf8 only supports FP32 output");
+    const bool bf8_eligible =
+        dtype == at::kFloat &&
+        table_block_size == 64 &&
+        rows_per_request == 1 &&
+        !output.has_value() &&
+        kv_cache.dim() == 4 && kv_cache.size(1) == 64 && kv_cache.size(2) == 1 && kv_cache.size(3) == 68 &&
+        q.dim() == 4 && q.size(1) == 1 && q.size(3) == 64 &&
+        q_sf.dim() == 3 && q_sf.size(1) == 1 &&
+        (q.size(2) == 16 || q.size(2) == 32 || q.size(2) == 64) &&
+        max_context_len >= 0 &&
+        context_lens.dim() == 1 && context_lens.numel() == q.size(0) &&
+        (dg_mode == Fp4KernelMode::kBf8 ||
+         (dg_mode == Fp4KernelMode::kAuto && max_context_len >= 4096 && q.size(0) <= 64));
+    if (bf8_eligible) {
+        auto dev_opt = try_get_fp4_device_info(q.device().index());
+        if (dev_opt.has_value() && dev_opt->is_gfx938) {
+            return fp8_fp4_paged_mqa_logits(
+                std::make_tuple(q, std::optional<torch::Tensor>(q_sf)),
+                kv_cache, weights, context_lens.view({q.size(0), 1}),
+                block_table, std::nullopt, max_context_len, std::nullopt, false);
+        }
+    }
+    if (dg_mode == Fp4KernelMode::kBf8) {
+        TORCH_CHECK(false, "DG_FP4_PAGED_MQA_KERNEL=bf8 requires gfx938, table_block_size=64, rows_per_request=1, out=None");
+    }
+
+
+    torch::Tensor out;
+    if (output.has_value()) {
+        out = *output;
+        TORCH_CHECK(out.device() == q.device() && out.dim() == 2 &&
+                    out.size(0) == batch && out.size(1) >= max_context_len && out.stride(1) == 1,
+                    "paged_mqa_logits_fp4: out must be [B,>=max_context_len] on the Q device with contiguous columns");
+    } else {
+        // DeepGEMM aligns the row stride to the split and to 1 KB.
+        const int64_t alignment = dtype == at::kBFloat16 ? 2 * kSplitKV : kSplitKV;
+        const int64_t aligned = (max_context_len + alignment - 1) / alignment * alignment;
+        out = torch::empty({batch, aligned}, q.options().dtype(dtype)).slice(1, 0, max_context_len);
+    }
+    if (batch == 0 || max_context_len == 0) return out;
+
+    const auto launch = dtype == at::kBFloat16 ? launch_fp4_logits<at::BFloat16> : launch_fp4_logits<float>;
+    return launch(q, q_sf, kv_cache, weights, context_lens, block_table, schedule_meta,
+                  max_context_len, table_block_size, rows_per_request, out);
 }
 
 torch::Tensor get_paged_mqa_logits_fp4_metadata(

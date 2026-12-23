@@ -31,7 +31,8 @@
 //              kv_cache [pages, 64, 1, 68] for both table_block_size=64 (dense) and 8 (sparse)
 //     Best at: verify (rpr=6, req6), draft (rpr=5, row_reuse), and sparse candidate (tb=8).
 //
-// Runtime selector env var for Scheme 2 entry point paged_mqa_logits_fp4:
+// BF16 output requires Scheme 2 (auto or row_reuse). Forcing bf8 raises an error.
+// FP32 dispatch for paged_mqa_logits_fp4:
 //   DG_FP4_PAGED_MQA_KERNEL = auto (default) | row_reuse | bf8
 //     - row_reuse: always use Scheme 2 (bit-exact with lightop)
 //     - bf8:       force Scheme 1 when shape/layout compatible (tb=64, rpr=1, out=None)
@@ -54,7 +55,7 @@ torch::Tensor paged_mqa_logits_fp4(
     const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
     const std::optional<torch::Tensor>& schedule_meta, int64_t max_context_len,
     int64_t table_block_size = 64, std::optional<torch::Tensor> out = std::nullopt,
-    int64_t rows_per_request = 1);
+    int64_t rows_per_request = 1, std::optional<at::ScalarType> out_dtype = std::nullopt);
 
 torch::Tensor get_paged_mqa_logits_fp4_metadata(
     const torch::Tensor& context_lens, int64_t block_kv, int64_t num_sms,

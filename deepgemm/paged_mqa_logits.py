@@ -188,8 +188,14 @@ def paged_mqa_logits_fp4(
     table_block_size: int = 64,
     out: Optional[torch.Tensor] = None,
     rows_per_request: int = 1,
+    out_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """FP4 paged MQA logits combining Scheme 1 (bf8) and Scheme 2 (row_reuse/req6).
+
+    out_dtype defaults to out.dtype if provided, otherwise torch.float32.
+    Only torch.float32 and torch.bfloat16 are supported. An explicit dtype
+    must match out. BF16 rounds the final FP32 score once during writeback
+    and uses Scheme 2 in auto mode. Forcing bf8 with BF16 raises an error.
 
     Controlled by DG_FP4_PAGED_MQA_KERNEL=auto|row_reuse|bf8.
     - Scheme 1 (bf8): DeepGEMM native E5M2 MMAC (dense decode rpr=1, tb=64).
@@ -197,5 +203,5 @@ def paged_mqa_logits_fp4(
     """
     return op.paged_mqa_logits_fp4(
         q, q_sf, kv_cache, weights, context_lens, block_table,
-        schedule_meta, max_context_len, table_block_size, out, rows_per_request,
+        schedule_meta, max_context_len, table_block_size, out, rows_per_request, out_dtype,
     )
