@@ -258,13 +258,14 @@ constexpr uint32_t kLLPackedTileColumns = 256;
 constexpr uint32_t kLLPackedRowStride = kLLPackedTileColumns + 4;
 enum class HTCombineReturn { Bf16, Int8 };
 
-// V4.1 and HY4 peers can independently select LL, BM64 or BM128. They exchange
+// V4.1, HY4 and Step5 peers can independently select LL, BM64 or BM128. They exchange
 // the same INT8 payload. In each group of 64 columns, swap the two 4-way
 // indices so the four dwords held by an MMAC lane form one 16-byte store.
 // The permutation is its own inverse. The scale group is unchanged.
 __host__ __device__ constexpr bool use_mmac_return_order(uint32_t hidden, uint32_t intermediate) {
     return (hidden == 5120 && intermediate == 2304) ||
-           (hidden == 6144 && intermediate == 2048);
+           (hidden == 6144 && intermediate == 2048) ||
+           (hidden == 4096 && intermediate == 1536);
 }
 
 __host__ __device__ constexpr uint32_t mmac_return_column(uint32_t column) {

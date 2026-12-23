@@ -1573,13 +1573,17 @@ static void fp8_mega_moe_launch(
         sel_tokens >= 1024 && sel_tokens <= 8192 && !dispatch_env &&
         !l1w16_env && !l1w16_min_env && !w16l2w16_env && !w16l2_env && !l1w12_env;
     if (use_hy4_w12) n_disp_sms = 6;
-    const int block_n_ht = (use_l2w12 || use_hy4_w12) ? 768 : 512;
     // With the vector INT8 return, Step5 W12P uses fewer spills than W16
     // and wins on S64 EP8 at 1K through 8K. Keep explicit W16 tuning intact.
     const bool prefer_step5_w12 = is_step5_shape && use_ht && packed_return_supported &&
         !use_ring_buffer && num_sms == 64 && num_ranks == 8 && num_experts_per_rank == 44 &&
         block_m_ht == 128 && sel_tokens >= 1024 && sel_tokens <= 8192 &&
         !l1w16_min_env && !w16l2w16_env;
+    // Step5 reuses the four 384-element L1 groups and writes the L2
+    // accumulators directly in MMAC order. Keep explicit tuning overrides.
+    const bool use_step5_w12 = prefer_step5_w12 && !dispatch_env && !l1w16_env &&
+        !w16l2_env && !l1w12_env;
+    const int block_n_ht = (use_l2w12 || use_hy4_w12 || use_step5_w12) ? 768 : 512;
     const bool l1w16_default_on = (is_hy4_shape && !use_hy4_w12) ||
         (is_step5_shape && !prefer_step5_w12);
     // Capacity gate: the 4 x 1024-wide tiles need enough m-blocks per expert to
@@ -1699,7 +1703,7 @@ static void fp8_mega_moe_launch(
 #endif
 
 #if !defined(DG_MEGA_SKIP_HT)
-    const bool ht_full_row = use_ht && packed_return_supported &&
+    const bool ht_full_row = use_ht && packed_return_supported && !use_step5_w12 &&
         unified_ht_row_scale_geometry(cfg_bm, 64, hidden, intermediate_hidden,
                                       768, 12, 12, cfg_bn, cfg_bn == 768 ? 12 : 8)
         && l1w12_ok && !use_l1w16 && !use_w16_l2w12 && !use_w16_l2w16;
@@ -2400,6 +2404,8 @@ static void fp8_mega_moe_launch(
 #if !defined(DG_MEGA_SKIP_HT) && !DG_MEGAMOE_DBUG
         if (use_hy4_w12) {
             LAUNCH_HT_UNIFIED(64, 8, 6144, 2048, 6, 128, 12, 768, 12, 768, false, 32, 8, 768, 12, 384, false, 0);
+        } else if (use_step5_w12) {
+            LAUNCH_HT_UNIFIED(64, 8, 4096, 1536, 6, 128, 12, 768, 12, 768, false, 44, 8, 768, 12, 384, false, 0);
         } else
 #endif
         {

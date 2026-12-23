@@ -900,7 +900,8 @@ template <int32_t N, int K,
           int kGroupSizeArg = 0, bool kAbsNColBaseArg = false,
           bool kRegOptArg = false, bool kPairA128 = false,
           bool kAdjacentGateUp = false, bool kFixedScale = false,
-          int kMinValidRows = 0, bool kStageFullRow = false, bool kStaticFastMath = false, bool kS64HT = false>
+          int kMinValidRows = 0, bool kStageFullRow = false, bool kStaticFastMath = false,
+          bool kS64HT = false, bool kStep5W12 = false>
 __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -1548,11 +1549,11 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // Use the dead slots 0 and 1 near the end of the even half to start the
     // odd half's first two LDS reads. The last even wait may leave odd row 0 pending.
     constexpr bool kCarryAReads = kPairA128 &&
-        (kFixedScale || (kStageFullRow && kStaticFastMath) ||
+        (kFixedScale || (kStageFullRow && kStaticFastMath) || kStep5W12 ||
          (N == 4096 && K == 6144 && kGS == 384)) &&
         kMSubtiles == 8 && kASlots == 4;
 
-    constexpr bool kCrossStage = kCarryAReads && N == 4096 && K == 6144 &&
+    constexpr bool kCrossStage = kCarryAReads && (kStep5W12 || (N == 4096 && K == 6144)) &&
         kGS == 384 && BLOCK_M == 128 && BLOCK_N == 768 && kAdjacentGateUp &&
         !kFixedScale && !kStageFullRow;
 
@@ -2177,7 +2178,8 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                 const int m_loop = mh * kMHalf + m_loc;
                 if (empty_subtile(m_loop)) break;
                 const float row_scale = row_scale_cache[m_loc];
-                constexpr bool kDualPair = !kIsInt8 && !kS64HT && N == 4096 && K == 6144 &&
+                constexpr bool kDualPair = !kIsInt8 && !kS64HT &&
+                    ((N == 4096 && K == 6144) || kStep5W12) &&
                     BLOCK_M == 128 && BLOCK_N == 768 && NUM_WARPS == 12 &&
                     kPairA128 && kAdjacentGateUp && kEpilogueMRounds == 1;
                 float g4[kMmacVgprs], u4[kMmacVgprs];
@@ -2685,6 +2687,8 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     constexpr int kALdsRowPairStride = 128;
     // HY4 has five full groups and a final K128 pair. The scale table
     // includes that last group, even for a short M tile.
+    constexpr bool kStep5Direct = N == 4096 && K == 1536 && kPackedScale &&
+        kInterleavedReturnTileN == kReturnTileColumns;
     constexpr bool kHy4Tail = N == 6144 && K == 2048 && GROUP_SIZE == 384 &&
         BLOCK_K == 64 && !kIsInt8;
     constexpr int K_OUT_ITERS = (K + GROUP_SIZE - 1) / GROUP_SIZE;
@@ -2813,7 +2817,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         (BLOCK_M == 128 || ((kFullRowMode || kFixedScale) && (kS64HT || BLOCK_M >= 64) && BLOCK_M < 128)) &&
         kAStages == 4 &&
         ((BLOCK_N == 768 && NUM_WARPS == 12) ||
-         ((kFixedScale || kExternalAProducer) && BLOCK_N == 512 && NUM_WARPS == 8)) &&
+         ((kFixedScale || kExternalAProducer || kStep5Direct) && BLOCK_N == 512 && NUM_WARPS == 8)) &&
         kNFragments == 4 && kNumALoadsPerWarp == 1 && K_IN_ITERS == 6 &&
         (k_tiles % 6 == 0 || kHy4Tail)));
     static_assert(!kExternalAProducer || (kPairA128 &&
@@ -3299,7 +3303,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     // Both K64 halves were published together. While the final even
     // M fragments compute, read the first two odd A fragments into
     // the freed slots and let one request survive the last even wait.
-    constexpr bool kCarryLdsAcrossHalves = (kBand64 || kFixedScale || kHy4Tail) &&
+    constexpr bool kCarryLdsAcrossHalves = (kBand64 || kFixedScale || kHy4Tail || kStep5Direct) &&
         kPairA128 && !kExternalAProducer && kMSubtiles == 8 && kASlots == 4;
 
     #define COMPUTE_M_A128_HT(M, B_CUR, B_NXT, PREFETCH, EARLY_ODD)                   \
@@ -3659,8 +3663,12 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         constexpr bool kHy4Direct = kHy4Tail && kInterleavedReturnTileN == 768;
         static_assert(!kHy4Direct || (BLOCK_N == 768 && NUM_WARPS == 12 &&
                       kPackedScale && !kFp8Return && !kFixedScale && !kFullRowMode));
-        constexpr bool kDirectInt8Return = (kS64HT && kBand64) || kHy4Direct;
-        constexpr int kDirectScaleStride = kHy4Direct ? NUM_WARPS : 16;
+        static_assert(!kStep5Direct || (((BLOCK_N == 512 && NUM_WARPS == 8) ||
+                      (BLOCK_N == 768 && NUM_WARPS == 12)) &&
+                      GROUP_SIZE == 384 && !kFp8Return && !kFixedScale && !kFullRowMode));
+        constexpr bool kGroupwiseDirect = kHy4Direct || kStep5Direct;
+        constexpr bool kDirectInt8Return = (kS64HT && kBand64) || kGroupwiseDirect;
+        constexpr int kDirectScaleStride = kGroupwiseDirect ? NUM_WARPS : 16;
         // A short tile may have more than one incomplete M16 panel.
         constexpr bool kOnlyLastPartial = kS64HT && kMSubtiles >= 3;
         constexpr int kBandStrideI8 = kLargeBand ? BLOCK_N : CombineLayout::kBandStride;
@@ -3698,10 +3706,10 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         // For groupwise Step5 the 512/1024-column GEMM tiles can straddle
         // a 768-column wire tile. Locate each 16-byte store independently.
         constexpr bool kGroupwisePacked = kInterleavedReturnScales && !kFullRowMode &&
-            !kFixedScale && !kHy4Direct;
+            !kFixedScale && !kGroupwiseDirect;
         static_assert(!kGroupwisePacked || (N == 4096 && K == 1536 && !kIsInt8 && !kPackedScale &&
                       (BLOCK_N == 512 || BLOCK_N == 1024) && !kFp8Return && !kBand64));
-        constexpr bool kCrossTile = kGroupwisePacked ||
+        constexpr bool kCrossTile = kGroupwisePacked || (kStep5Direct && BLOCK_N == 512) ||
             (kFixedScale && kFp8Return && BLOCK_N != kInterleavedReturnTileN);
         static_assert(!kInterleavedReturnScales || kInterleavedReturnTileN == kReturnTileColumns);
         int dst_payload_base = n_block_start;
@@ -3788,6 +3796,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                     for (int i = 0; i < 2; ++i) {
                         const int m = b * kBandSubtiles + sub + i;
                         if (m >= kMSubtiles) continue;
+                        const float input_scale = kStep5Direct ? SMEM_SCALE_ROW(m)[0] : 1.0f;
                         #pragma unroll
                         for (int f = 0; f < kNFragments; ++f) {
                             #pragma unroll
@@ -3798,6 +3807,12 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                                 // The accumulators have no consumers outside this
                                 // epilogue. Reuse their registers for the scaled values.
                                 asm("v_pk_mul_f32 %0, %0, %1" : "+&v"(pair) : "v"(weights));
+                                // Match the Step5 scatter's FP32 rounding order. Include
+                                // the row scale in both the peak and the payload.
+                                if constexpr (kStep5Direct) {
+                                    const FloatPair rows{input_scale, input_scale};
+                                    asm("v_pk_mul_f32 %0, %0, %1" : "+&v"(pair) : "v"(rows));
+                                }
                                 acc[m][f][j] = pair[0];
                                 acc[m][f][j + 1] = pair[1];
                                 amax[i] = fmaxf(amax[i], fmaxf(fabsf(pair[0]), fabsf(pair[1])));
@@ -3818,15 +3833,16 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                              full_block_valid || owned_m * kMmacRows + lane_row < valid_rows);
                     float owned_inv = 0.0f;
                     if (owned_valid) {
-                        const float row_scale = kFixedScale ? fixed_ht_activation_unit : SMEM_SCALE_ROW(owned_m)[0];
+                        const float row_scale = kStep5Direct ? 1.0f :
+                            kFixedScale ? fixed_ht_activation_unit : SMEM_SCALE_ROW(owned_m)[0];
                         if constexpr (kS64HT) {
                             owned_inv = (peak > 0.0f)
                                 ? qmax * __frcp_rn(peak) : 0.0f;
                         } else {
                             // The first two floats at and above 127 * 2^-128
                             // overflow 127 * round_f32(1 / peak). Mask those
-                            // groups before the unclamped HY4 pack.
-                            constexpr float kPeakCutoff = kHy4Direct ? 0x1.fc0002p-122f : 0.0f;
+                            // groups before the unclamped groupwise pack.
+                            constexpr float kPeakCutoff = kGroupwiseDirect ? 0x1.fc0002p-122f : 0.0f;
                             owned_inv = (peak > kPeakCutoff && row_scale != 0.0f)
                                 ? (row_scale >= 0.0f ? qmax : -qmax) * __frcp_rn(peak) : 0.0f;
                         }
@@ -3834,10 +3850,10 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                         if ((lane_id & 16) == 0) {
                             const int row = (sub + owned) * kMmacRows + lane_row;
                             if constexpr (kDirectInt8Return) {
-                                // Only S64 pre-divides the input scale. HY4 folds the
-                                // sign into owned_inv and transmits a positive scale.
+                                // S64 pre-divides the input scale. HY4 folds its sign
+                                // into owned_inv. Step5 has already applied it above.
                                 return_scale_lds[(band_row_base + row) * kDirectScaleStride + warp_id] =
-                                    kHy4Direct ? peak * fabsf(row_scale) * (1.0f / qmax) : peak * row_scale;
+                                    kGroupwiseDirect ? peak * fabsf(row_scale) * (1.0f / qmax) : peak * row_scale;
                             } else {
                                 scale_lds[row * kScaleStride + warp_id] = peak * fabsf(row_scale) * (1.0f / qmax);
                             }
@@ -3871,7 +3887,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                                     if constexpr (kFp8Return) {
                                         const uint32_t lo = __builtin_hcu_cvt_pk_fp8_f32(low[0], low[1], 0u, false);
                                         pk = __builtin_hcu_cvt_pk_fp8_f32(high[0], high[1], lo, true);
-                                    } else if constexpr (kHy4Direct) {
+                                    } else if constexpr (kGroupwiseDirect) {
                                         // The group peak bounds the rounded product below
                                         // 127.5. Keep the bias add separate for ties to even.
                                         const FloatPair bias{0x1.8p23f, 0x1.8p23f};
@@ -3899,8 +3915,14 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                             if constexpr (kDirectInt8Return) {
                                 static_assert(kMmacReturnOrder);
                                 const int column = warp_id * 64 + lane_group * 16;
+                                // A Step5 BN512 tile can straddle the 64-byte scale line.
+                                // All lanes of a wave stay within one 64-column group.
+                                const uint32_t offset = kStep5Direct && BLOCK_N == 512
+                                    ? n_block_start + column +
+                                      packed_return_payload_padding(n_block_start + warp_id * 64)
+                                    : dst_payload_base + column;
                                 const uint64_t addr = reinterpret_cast<uint64_t>(
-                                    smem_dst_row_ptr[band_row_base + row]) + dst_payload_base + column;
+                                    smem_dst_row_ptr[band_row_base + row]) + offset;
                                 asm volatile("global_store_dwordx4 %0, %1, off slc"
                                              :: "v"(addr), "v"(packed_group) : "memory");
                             }
@@ -4082,7 +4104,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                     const int row = scatter_tid / kVectors;
                     const int vec = scatter_tid % kVectors;
                     uint64_t dst = row < valid_rows
-                        ? reinterpret_cast<uint64_t>(smem_dst_row_ptr[row]) + dst_scale_base + vec * 16 : 0;
+                        ? reinterpret_cast<uint64_t>(smem_dst_row_ptr[row]) + scale_store_offset(vec) : 0;
                     asm volatile("" : "+v"(dst));
                     epi_barrier();
                     if (row < valid_rows) {

@@ -123,7 +123,8 @@ using megamoe_vec4i_t = __attribute__((__vector_size__(16))) int32_t;
 __host__ __device__ constexpr uint32_t packed_row_bytes(uint32_t hidden) {
     return hidden + ((hidden + kReturnTileColumns - 1) / kReturnTileColumns) * kReturnScaleStride;
 }
-static_assert(packed_row_bytes(5120) == 5568 && packed_row_bytes(6144) == 6656);
+static_assert(packed_row_bytes(4096) == 4480 && packed_row_bytes(5120) == 5568 &&
+              packed_row_bytes(6144) == 6656);
 
 template <bool MmacOrder>
 static __device__ __forceinline__ void* combine_slot(
@@ -409,11 +410,11 @@ template <uint32_t kTopk, uint32_t kHidden>
 static __device__ __forceinline__ void combine_s64_l2_returns(
     hip_bfloat16* y, const BufferSlices& slices, uint32_t num_tokens,
     uint32_t sm, uint32_t warp, uint32_t lane) {
-    constexpr bool kHy4 = kHidden == 6144 && kTopk == 8;
-    static_assert(kHy4 || (kHidden == 5120 && (kTopk == 3 || kTopk == 6)));
+    constexpr bool kTop8 = (kHidden == 4096 || kHidden == 6144) && kTopk == 8;
+    static_assert(kTop8 || (kHidden == 5120 && (kTopk == 3 || kTopk == 6)));
     constexpr uint32_t kTokenBytes = kHidden * sizeof(hip_bfloat16);
     constexpr uint32_t kStripes = kHidden / (2 * 512), kPrefetch = 3;
-    constexpr uint32_t kSlots = kHy4 ? kPrefetch : kStripes;
+    constexpr uint32_t kSlots = kTop8 ? kPrefetch : kStripes;
     constexpr uint32_t kGroupsPerWave = kHidden / (2 * 64);
     constexpr uint32_t kTokensPerBlock = 12 / 2;
     using Payload = __attribute__((__vector_size__(8))) int32_t;
@@ -503,7 +504,7 @@ static __device__ __forceinline__ void combine_s64_l2_returns(
             __builtin_amdgcn_sched_barrier(0);
             asm volatile("s_waitcnt vmcnt(%0) lgkmcnt(0)" :: "n"(pending * kTopk) : "memory");
             __builtin_amdgcn_sched_barrier(0);
-            if (!kHy4 && j + kPrefetch < kStripes) fetch(j + kPrefetch);
+            if (!kTop8 && j + kPrefetch < kStripes) fetch(j + kPrefetch);
             float acc[8] = {};
             #pragma unroll
             for (uint32_t k = 0; k < kTopk; ++k) {
@@ -512,8 +513,8 @@ static __device__ __forceinline__ void combine_s64_l2_returns(
                 accumulate_return_four(acc, payload[0], factors[k]);
                 accumulate_return_four(acc + 4, payload[1], factors[k]);
             }
-            // HY4 reuses this stripe's slot only after consuming every route.
-            if (kHy4 && j + kPrefetch < kStripes) fetch(j + kPrefetch);
+            // Top-k 8 reuses this stripe's slot only after consuming every route.
+            if (kTop8 && j + kPrefetch < kStripes) fetch(j + kPrefetch);
             megamoe_vec4i_t packed;
             #pragma unroll
             for (uint32_t i = 0; i < 4; ++i)
@@ -796,21 +797,21 @@ void mega_moe_fp8_kernel_unified(
     constexpr uint32_t kL2TailOverlap =
         kNumL2BlockNs * BLOCK_N - L2_SHAPE_N;  // 0 when it divides exactly
 
-    // L2-W12X (BN768 + 12 math warps): exact coverage instead of the overlap
-    // above.  Wide tiles ((n_blk < kNumL2WideTiles) x 768 cols) run all 12
-    // warps.  If L2_SHAPE_N leaves a half-width remainder the last tile keeps
-    // the BN512 / 8 math + 4 mirror layout (V4.1: 5120 = 6x768 + 512 -> six
-    // wide tiles plus one 512-wide tail).  When it divides exactly there is no
-    // tail at all (hy4 / minimax-m3.1: 6144 = 8x768) and kL2HasTail drops the
-    // second GEMM/scatter body at compile time, so that shape carries a single
-    // 12-wave body -- no duplicated live ranges to spill.
-    // Same shape test as megamoe/patches/minimax_m31_support_20261104.patch.
+    // Cover L2 exactly with 12-wave tiles and zero, one or two 8-wave
+    // tiles. Step5 replaces the would-be 256-column remainder and its
+    // preceding wide tile with two 512s. Each has four mirror waves.
     constexpr uint32_t kL2WideN = 768;
+    constexpr bool kStep5Direct = kNumSMs == 64 && kNumDispatchSMs == 6 &&
+        kNumRanks == 8 && kNumExpertsPerRank == 44 &&
+        kNumTopk == 8 && kHidden == 4096 && kIntermediateHidden == 1536 &&
+        !kUseRingBuffer && !kIsInt8 && kAdjacentGateUp && DG_MEGAMOE_DBUG == 0 &&
+        BLOCK_M == 128 && BLOCK_N == 768 && BLOCK_K == 64 && kNumTotalWarps == 12 &&
+        kNumMathWarps == 12 && kNumMathWarpsL2 == 12 && kL1BlockN == 768 && kHTGroupSizeArg == 384;
     constexpr bool kUseL2W12X =
         (BLOCK_N == kL2WideN) && (BLOCK_M == 128) && (BLOCK_K == 64) &&
         (kNumMathWarpsL2 == 12) && (kNumTotalWarps >= 12) &&
         (kL2TailOverlap == 0 ? (L2_SHAPE_N % kL2WideN == 0)
-                             : (kL2TailOverlap == 256));
+                             : (kL2TailOverlap == 256 || kStep5Direct));
     // The short L1 tiles use the same N fragments as the full tile. All
     // launch waves must compute because the tails change the barrier count.
     constexpr bool kL1FullW12 = BLOCK_K == 64 &&
@@ -825,12 +826,15 @@ void mega_moe_fp8_kernel_unified(
         "Same-lane FP8 L1 needs complete gate/up fragment pairs in every math wave");
     constexpr bool kL2ShortRows = !kIsInt8 && kUseL2W12X &&
         kNumTotalWarps == 12;
-    constexpr uint32_t kNumL2WideTiles = kUseL2W12X ? (L2_SHAPE_N / kL2WideN) : 0;
+    constexpr uint32_t kNumL2WideTiles =
+        kStep5Direct ? 4 : (kUseL2W12X ? L2_SHAPE_N / kL2WideN : 0);
     constexpr uint32_t kL2TailN =
-        L2_SHAPE_N - kNumL2WideTiles * kL2WideN;  // 512 (V4.1) or 0 (exact)
+        kStep5Direct ? 512 : L2_SHAPE_N - kNumL2WideTiles * kL2WideN;
+    static_assert(!kUseL2W12X || kNumL2WideTiles * kL2WideN +
+                  (kNumL2BlockNs - kNumL2WideTiles) * kL2TailN == L2_SHAPE_N);
     constexpr bool kL2HasTail = kUseL2W12X && (kL2TailN != 0);
     static_assert(!kUseL2W12X || kL2TailN == 0 || kL2TailN == 512,
-                  "L2-W12X allows no tail tile or exactly one 512-wide tail");
+                  "L2-W12X narrow tiles must each have 512 columns");
 
     // Fused L1 (BM=128/BK=64): the L1 GEMM epilogue performs SwiGLU +
     // group-wise quantization and writes l2_token/l2_sf directly --no
@@ -1036,9 +1040,9 @@ void mega_moe_fp8_kernel_unified(
         (kL2ScaleTableFloats > kMathAmaxFloats)
             ? (kL2ScaleTableFloats * 2) : (kMathAmaxFloats * 2);
     constexpr uint32_t kSiluResultElems =
-        // Keep the seven input slots live until every wave has consumed
-        // s_last. Each of the twelve waves then owns one output scale.
-        kHy4W12 ? 2u * (kL2ScaleTableFloats + BLOCK_M * kNumMathWarpsL2) :
+        // Preserve the input ratios and s_last until every wave has read them.
+        // Each L2 math wave contributes one return scale per row.
+        (kHy4W12 || kStep5Direct) ? 2u * (kL2ScaleTableFloats + BLOCK_M * kNumMathWarpsL2) :
         kLLGemm ? 16u :
         (BLOCK_M >= 256) ? 16u :
         ((kSiluNeededElems > 2 * kIntermediateHidden)
@@ -1085,7 +1089,7 @@ void mega_moe_fp8_kernel_unified(
         supports_ht_packed_return(kHidden, kIntermediateHidden);
     constexpr bool kMmacReturnOrder = kUniformReturnShape &&
         use_mmac_return_order(kHidden, kIntermediateHidden);
-    // Step5: coalesce the group-64 INT8 scatter in the retired A tile.
+    // Step5 fallback kernels coalesce the INT8 scatter in the retired A tile.
     // Keep the common 768-column wire format even when a peer uses BM64.
     constexpr bool kStep5PackedScatter = kNumSMs == 64 && kNumRanks == 8 &&
         kNumExpertsPerRank == 44 && kNumTopk == 8 && kHidden == 4096 &&
@@ -1094,7 +1098,7 @@ void mega_moe_fp8_kernel_unified(
         BLOCK_K == 64 && !kUseL2W12X && BLOCK_N == kNumMathWarpsL2 * 64 &&
         (BLOCK_N == 512 || BLOCK_N == 1024);
     constexpr bool kStagedReturn = kUniformReturnShape && !kWideRowScale &&
-        !kStep5PackedScatter && !kHy4W12;
+        !kStep5PackedScatter && !kHy4W12 && !kStep5Direct;
     constexpr bool kLLPacked = kStagedReturn && kLLGemm && BLOCK_N == kLLPackedTileColumns;
     constexpr bool kHTDirectPacked = kStagedReturn && !kLLGemm && !kUseL2W12X &&
         BLOCK_M != 256 && BLOCK_N == kNumMathWarpsL2 * 64;
@@ -1121,10 +1125,12 @@ void mega_moe_fp8_kernel_unified(
     // Leave space in the BF16-sized slot for base alignment and one 64 B
     // scale line per tile. Both payload and sideband start on a 64 B boundary.
     constexpr bool kInterleavedReturnScales =
-        (kHy4W12 || kStep5PackedScatter || (kWideRowScale && kL2ShortRows &&
+        (kHy4W12 || kStep5Direct || kStep5PackedScatter || (kWideRowScale && kL2ShortRows &&
          kL2WideN == kReturnTileColumns && (!kL2HasTail || kL2TailN == 512))) &&
         (kReturnScaleStride - 1 + kHidden +
          ((kHidden + kReturnTileColumns - 1) / kReturnTileColumns) * kReturnScaleStride <= 2 * kHidden);
+    static_assert(!kStep5Direct || (kUseInt8Combine && kInterleavedReturnScales && kMmacReturnOrder &&
+                  kL2Groups == 4 && kL2PairA128 && kSiluResultElems >= 2 * kMathAmaxFloats));
     static_assert(!kHy4W12 || (kUseInt8Combine && kInterleavedReturnScales &&
                   kMmacReturnOrder && kL2PairA128 && kNumMathWarpsL2 == 12 && !kL2HasTail));
     static_assert(!(kWideRowScale || kStep5PackedScatter) ||
@@ -1284,11 +1290,11 @@ void mega_moe_fp8_kernel_unified(
 
     // =====================================================================
     // Pool blocks here count kMinCandidateBlockM rows, not GEMM tiles.
-    // HY4 stores six scales per pool row. One spare word per row suffices
+    // HY4 stores six scales per row and Step5 four. One spare word suffices
     // for (source rank, token) keys since the pool covers at least nr * Tmax.
-    static_assert(!kHy4W12 || (kFullRowSfStride == kL2Groups &&
+    static_assert(!(kHy4W12 || kStep5Direct) || (kFullRowSfStride == kL2Groups &&
                   kIntermediateHidden / kGroupQuantSize >= kFullRowSfStride + 1));
-    constexpr bool kReusePull = kS64HT || kHy4W12;
+    constexpr bool kReusePull = kS64HT || kHy4W12 || kStep5Direct;
     const auto pull_cache = [&]() -> uint32_t* {
         return slices.l2_sf_buffer.get_data_buffer<uint32_t>(0) +
             static_cast<uint64_t>(workspace.num_max_pool_blocks) * kMinCandidateBlockM * kFullRowSfStride;
@@ -2356,11 +2362,11 @@ void mega_moe_fp8_kernel_unified(
                                              (kStageBF16 && (kS64HT || decltype(rows_tag)::value >= 64))),
                                          kAdjacentGateUp, false,
                                          decltype(min_rows_tag)::value,
-                                         kStageBF16, kStaticFastMath, kS64HT>(
+                                         kStageBF16, kStaticFastMath, kS64HT, kStep5Direct>(
                                     matrixA, matrixB, 0,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m,
-                                    kS64HT ? valid_m : scheduler.get_num_tokens(expert_idx),
+                                    (kS64HT || kStep5Direct) ? valid_m : scheduler.get_num_tokens(expert_idx),
                                     math_warp_offset,
                                     kStageBF16
                                         ? slices.l2_output_buffer.get_data_buffer<uint8_t>(0)
@@ -2526,8 +2532,8 @@ void mega_moe_fp8_kernel_unified(
         };
         if constexpr (kLLGemm) {
             scheduler.for_each_l1_block(run_l1_tile);
-        } else if constexpr (kS64HT || kHy4W12) {
-            // HY4 fits in a single page of the same expert prefix scheduler.
+        } else if constexpr (kS64HT || kHy4W12 || kStep5Direct) {
+            // HY4 and Step5 fit in one page of the same expert prefix scheduler.
             scheduler.template for_each_l1_block_s64<kFullRowStageBlocks>(
                 workspace.get_l1_tile_cursor_ptr(), &smem_tile_id, run_l1_tile, true);
         } else {
@@ -2664,7 +2670,7 @@ void mega_moe_fp8_kernel_unified(
             //            identical inputs -> identical duplicate bytes).
             [[maybe_unused]] const uint32_t n_col_base = kUseL2W12X
                 ? ((n_blk < kNumL2WideTiles) ? (n_blk * kL2WideN)
-                                             : (kNumL2WideTiles * kL2WideN))
+                                             : (kNumL2WideTiles * kL2WideN + (n_blk - kNumL2WideTiles) * kL2TailN))
                 : ((kL2TailOverlap != 0 &&
                     n_blk * BLOCK_N > L2_SHAPE_N - BLOCK_N)
                        ? (L2_SHAPE_N - BLOCK_N)
@@ -2981,15 +2987,15 @@ void mega_moe_fp8_kernel_unified(
                                 static_assert(!kS64HT || kWideDynamicReturn);
                                 // The pointers already address this M tile and tile_m
                                 // below is zero. The optimized scatter uses the local bound.
-                                const uint32_t row_bound = kFullRowScale
+                                const uint32_t row_bound = kFullRowScale || kStep5Direct
                                     ? valid_m : l2_scheduler.get_num_tokens(expert_idx);
                                 gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                          kHTGroupSize, decltype(row_tag)::value, decltype(n_tag)::value,
                                          BLOCK_K, decltype(waves_tag)::value, kIsInt8, true,
                                          kAStagesHT, kRegOptTileKernel, kL2DirectScatter,
                                          kALdsCap, kUseInt8Combine,
-                                         decltype(n_tag)::value == 768 || (kS64HT && kExternalAProducer),
-                                         kExternalAProducer || (kL2PairA128 && decltype(n_tag)::value == 768 &&
+                                         decltype(n_tag)::value == 768 || kStep5Direct || (kS64HT && kExternalAProducer),
+                                         kExternalAProducer || (kL2PairA128 && (decltype(n_tag)::value == 768 || kStep5Direct) &&
                                              (decltype(row_tag)::value == 128 || kS64HT ||
                                               (kFullRowScale && decltype(row_tag)::value >= 64))),
                                          false, kFullRowScale, false, kWideDynamicReturn,
@@ -3000,7 +3006,7 @@ void mega_moe_fp8_kernel_unified(
                                     math_warp_offset, L2_SHAPE_N, smem_l2_scale, a_lds_ht,
                                     &smem_bar_count, &smem_bar_sense, static_cast<int32_t>(n_col_base),
                                     smem_dst_row_ptr, dst_ptr_lds,
-                                    (kWideDynamicReturn || kHy4W12) ? smem_l2_scale +
+                                    (kWideDynamicReturn || kHy4W12 || kStep5Direct) ? smem_l2_scale +
                                         (kS64HT ? BLOCK_M : kL2ScaleTableFloats) : nullptr,
                                     combine_return, 0.0f, workspace.get_l2_tile_cursor_ptr(), &smem_tile_id);
                             };
@@ -3123,12 +3129,15 @@ void mega_moe_fp8_kernel_unified(
                     const bool l2_tail_band64 = kS64HT && !l2_wide_tile && kL2TailProducerEligible;
                     // Keep producer and consumer counts identical for the wide tail band.
                     constexpr int kCombineMSubtiles = CombineLayout::kBandRows / 16;
-                    const int l2_epi_bars = l2_tail_band64
+                    // Only the scale vectors cross waves in a direct INT8 return.
+                    const int l2_epi_bars = (l2_tail_band64 || kStep5Direct)
                         ? 1
                         : (kUseInt8Combine
                             ? 2 * ((l2_epi_subtiles + kCombineMSubtiles - 1) / kCombineMSubtiles)
                             : 2 * l2_epi_subtiles);
-                    const int l2_gemm_stage_bars = L2_SHAPE_K / BLOCK_K +
+                    // Step5 pairs K64 stages only for the M128 specialization.
+                    const int l2_gemm_stage_bars =
+                        L2_SHAPE_K / BLOCK_K / ((kStep5Direct && l2_epi_subtiles == 8) ? 2 : 1) +
                         (kL2DirectScatter ? l2_epi_bars : 0);
                     if (kL2TailProducerEligible && !l2_wide_tile && (kS64HT || l2_epi_subtiles >= 4)) {
                         constexpr uint32_t kKPair = 128;
@@ -3457,7 +3466,7 @@ void mega_moe_fp8_kernel_unified(
         }
     }
 
-    if constexpr (kS64HT || (kHy4W12 && kUseInt8Combine &&
+    if constexpr (kS64HT || ((kHy4W12 || kStep5Direct) && kUseInt8Combine &&
                             kInterleavedReturnScales && kMmacReturnOrder)) {
         if (kS64HT || combine_return != HTCombineReturn::Bf16) {
             combine_s64_l2_returns<kNumTopk, kHidden>(y, slices, num_tokens,
