@@ -259,15 +259,14 @@
         py::arg("recipe") = std::make_tuple(1, 128, 128));
 
 #define MQA_LOGITS_PYBIND \
-    m.def("mqa_logits", &deepgemm::mqa_logits, "Non-paged dense MQA logits", \
-          py::arg("Q"), py::arg("K"), py::arg("Weights"), py::arg("KS"), py::arg("KE"), \
-          py::arg("seq_len"), py::arg("kv_seq_len"), py::arg("num_heads"), py::arg("head_dim"), \
-          py::arg("KV_scale") = torch::nullopt, py::arg("clean_logits") = true, \
-          py::arg("D_out") = torch::nullopt); \
-    m.def("mqa_logits_compact", &deepgemm::mqa_logits_compact, "Non-paged compact MQA logits", \
-          py::arg("Q"), py::arg("K"), py::arg("Weights"), py::arg("KS"), py::arg("KE"), \
-          py::arg("seq_len"), py::arg("kv_seq_len"), py::arg("num_heads"), py::arg("head_dim"), \
-          py::arg("KV_scale"), py::arg("max_seqlen_k"));
+    m.def("mqa_logits", &deepgemm::mqa_logits, \
+          "Non-paged MQA logits", \
+          py::arg("Q"), py::arg("K"), py::arg("Weights"), \
+          py::arg("KS"), py::arg("KE"), \
+          py::arg("seq_len"), py::arg("kv_seq_len"), \
+          py::arg("num_heads"), py::arg("head_dim"), \
+          py::arg("KV_scale"), py::arg("max_seqlen_k"), \
+          py::arg("Q_scale") = py::none());
 
 #define PAGED_MQA_LOGITS_PYBIND \
     m.def("page_mqa_logits_sparse_mask", &deepgemm::page_mqa_logits_sparse_mask, "Sparse paged MQA logits", \
