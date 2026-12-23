@@ -13,7 +13,7 @@
 #include "hip_common.h"
 #include "m_grouped_w4a8_gemm_nt_contiguous.h"
 #include "hipc_w4a8/w4a8_intrinsics.h"
-#include "m_grouped_w4a8_gemm_nt_contiguous_wasp/bm128_bn512_bk64.inc.cuh"
+#include "m_grouped_w4a8_gemm_nt_contiguous_wasp/bm128_bn256_bk128.inc.cuh"
 
 namespace gfx92a {
 #define DEBUG 0
@@ -877,10 +877,6 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc(
 
   TORCH_CHECK(mode == 1002 || mode == 1006,
               "unsupported contiguous W4A8 mode: ", mode);
-//   if (mode == 1006) {
-//     return m_grouped_w4a8_gemm_nt_contiguous_wasp_bm128_bn512_bk64::run(
-//         input, b_qweight, output, a_scale, b_scale, m_indices);
-//   }
   TORCH_CHECK(input.is_cuda() && b_qweight.is_cuda() && output.is_cuda() &&
                   a_scale.is_cuda() && b_scale.is_cuda() && m_indices.is_cuda(),
               "m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc expects CUDA tensors");
@@ -913,6 +909,17 @@ torch::Tensor m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc(
   TORCH_CHECK(input.is_contiguous() && b_qweight.is_contiguous() && output.is_contiguous() &&
                   a_scale.is_contiguous() && b_scale.is_contiguous() && m_indices.is_contiguous(),
               "all tensors must be contiguous");
+
+  // The persistent pipeline consumes complete 128-row expert tiles.
+  // Keep the legacy path for mode 1002 and its wider dtype/shape support.
+  if (mode == 1006 && output.scalar_type() == at::ScalarType::BFloat16 &&
+      input.size(0) % 128 == 0 && output.size(1) % 256 == 0 &&
+      input.size(1) % 128 == 0) {
+    auto result = m_grouped_w4a8_gemm_nt_contiguous_hipc_pipeline_bm128_bn256_nloop4::run(
+        input, b_qweight, output, a_scale, b_scale, m_indices, 128, 256, 4);
+    DG_HIP_CHECK(hipGetLastError());
+    return result;
+  }
 
   if (output.scalar_type() == at::ScalarType::BFloat16) {
     launch_w4a8_hipc_contiguous_prefill<bhalf_t>(

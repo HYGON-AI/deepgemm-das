@@ -61,8 +61,10 @@ def m_grouped_w4a8_gemm_nt_contiguous_hipc(
     """Run contiguous W4A8 GEMM with K-packed HIPC weights and B scales /16.
 
     Mode 1006 is the default and requires expert segments padded to 128
-    rows, with a valid prefix followed by m_indices=-1 padding. It selects
-    16/32/64/128 rows per tile on the device and supports BF16 output.
+    rows, with a valid prefix followed by m_indices=-1 padding. On gfx936/938
+    it selects 16/32/64/128 rows per tile and supports BF16 output.
+    On gfx92a, BF16 shapes aligned to M/N/K=128/256/128 use the persistent
+    BM128/BN256 pipeline; other shapes and FP16 use the original path.
     Pass config={"MODE": 1002} to select the original implementation.
     """
     input, a_scale = a
@@ -87,6 +89,8 @@ def m_grouped_w4a8_gemm_nt_contiguous_hipc(
         m_indices = m_indices.to(torch.int32)
     if PRINT_SIZE_ENABLED:
         block_m, block_n, n_loop_num = (128, 512, 1) if mode == 1006 else (64, 128, 4)
+        if _get_current_gfx_arch() == "gfx92a":
+            block_m, block_n, n_loop_num = (128, 256, 1)
         print_contiguous_size(
             "m_grouped_w4a8_gemm_nt_contiguous_hipc",
             input,
