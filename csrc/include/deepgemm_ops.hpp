@@ -295,7 +295,21 @@
     m.def("fp8_fp4_paged_mqa_logits", &deepgemm::fp8_fp4_paged_mqa_logits, \
         py::arg("q"), py::arg("kv_cache"), py::arg("weights"), py::arg("context_lens"), py::arg("block_table"), \
         py::arg("schedule_meta"), py::arg("max_context_len"), py::arg("indices") = std::nullopt, \
-        py::kw_only(), py::arg("is_prefill") = false);
+        py::kw_only(), py::arg("is_prefill") = false); \
+    m.attr("PAGED_MQA_LOGITS_FP4_ABI") = deepgemm::kPagedMqaLogitsFp4Abi; \
+    m.attr("PAGED_MQA_LOGITS_FP4_PAIR_MIN_REQUESTS") = deepgemm::kPagedMqaLogitsFp4PairMinRequests; \
+    m.attr("PAGED_MQA_LOGITS_FP4_MAX_SCHEDULE_ROWS") = deepgemm::kPagedMqaLogitsFp4MaxScheduleRows; \
+    m.def("get_paged_mqa_logits_fp4_metadata", &deepgemm::get_paged_mqa_logits_fp4_metadata, \
+        "FP4 paged MQA split-KV schedule planner (Scheme 2 / LightOp 8e7a8eb1)", \
+        py::arg("context_lens"), py::arg("block_kv"), py::arg("num_sms"), \
+        py::arg("rows_per_request") = 1); \
+    m.def("paged_mqa_logits_fp4", &deepgemm::paged_mqa_logits_fp4, \
+        "FP4 paged MQA logits with Scheme 1 (bf8) and Scheme 2 (row_reuse/req6) dispatch", \
+        py::arg("q"), py::arg("q_sf"), py::arg("kv_cache"), py::arg("weights"), \
+        py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"), \
+        py::arg("max_context_len"), py::arg("table_block_size") = 64, \
+        py::arg("out") = std::nullopt, py::arg("rows_per_request") = 1, \
+        py::arg("out_dtype") = std::nullopt);
 
 #define PAGED_SPARSE_MQA_LOGITS_PYBIND \
     m.def("get_paged_sparse_mqa_logits_metadata", &deepgemm::get_paged_sparse_mqa_logits_metadata, \
