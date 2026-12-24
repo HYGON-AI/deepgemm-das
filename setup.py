@@ -29,6 +29,7 @@ WRAPPER_SOURCES = sorted(glob.glob('./csrc/arch/wrapper/*.cu'))
 
 GFX936_GFX938_SHARED_SOURCES = [
     './csrc/arch/gfx936_gfx938_shared/mqa_logits/mqa_logits_bf16_fp4.cu',
+    './csrc/arch/gfx936_gfx938_shared/mqa_logits/mqa_logits_mx.cu',
     './csrc/arch/gfx936_gfx938_shared/mqa_logits/mqa_logits_bf16.cu',
     './csrc/arch/gfx936_gfx938_shared/mqa_logits/mqa_logits_int8.cu',
     './csrc/arch/gfx936_gfx938_shared/asm_m_grouped_w16a16_gemm_nt_contiguous.cu',
@@ -95,6 +96,7 @@ GFX936_SOURCES = [
 
 GFX938_SOURCES = [
     './csrc/arch/gfx938/mqa_logits/mqa_logits_fp8.cu',
+    './csrc/arch/gfx938/mqa_logits/mqa_logits_mx_fp8.cu',
     './csrc/arch/gfx938/paged_mqa_logits/paged_sparse_mqa_fp8.cu',
     './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_prefill_fp8.cu',
     './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_grouped_sparse_fp8.cu',
