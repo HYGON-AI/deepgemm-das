@@ -176,10 +176,10 @@ def m_grouped_w4a8_gemm_nt_contiguous_hipc(
 
 - `a`：`(q_a, a_scale)`，`q_a` 为 `[M, K]` int8，`a_scale` 为 `[M]` 或 `[M, 1]`。
 - `b`：`(packed_weight, b_scale)`，`packed_weight` 必须使用 `pack_w4a8_moe_hipc_weight`/`pack_w4a8_contiguous_weight`生成，`b_scale` 为 `[E, N]` 或 `[E, N, 1]`。
-- `output`：输出 tensor，shape `[M, N]`，通常为 bf16/fp16。
+- `output`：输出 tensor，shape `[M, N]`，仅支持 BF16。
 - `m_indices`：shape `[M]`，dtype int32。`m_indices[i]` 表示第 `i` 行属于哪个 expert，padding 行填 `-1`。
 
-当前默认 `MODE=1006`，要求每个 expert 的连续区间按 128 行 padding，有效行在前、`m_indices=-1` 的 padding 行在后；该路径输出为 BF16。显式传入 `config={"MODE": 1002}` 可选择原实现。不要将不同 mode 的要求混用。
+默认 `MODE=1006`，兼容值 `MODE=1002` 在同一架构上调用相同的 WASP 内核。每个 expert 的行数须独立补齐到 128 的倍数，有效行在前，补齐行的 `m_indices=-1`。gfx92a 要求 N、K 分别为 256、128 的倍数，gfx936 和 gfx938 要求 N、K 分别为 512、64 的倍数。
 
 #### `m_grouped_w4a8_gemm_nt_masked_hipc`
 
@@ -310,6 +310,8 @@ def m_grouped_fp8_gemm_nt_contiguous(
 - `output`：输出 tensor，shape `[M, N]`，通常为 bf16。
 - `m_indices`：shape `[M]`，dtype int32。`m_indices[i]` 表示第 `i` 行属于哪个 expert，padding 行填 `-1`。
 - `shuffle_unique`：权重重排格式选择，默认 `1`。`1` 表示Prefill-Decode统一权重重排格式，`0` 表示Prefill-Decode非统一权重重排格式。
+
+gfx938 的 FP8 contiguous pair32 和 pair32_v2 仅支持 `MODE=1000`。每个 expert 的有效行后用 `m_indices=-1` 补齐到 256 行的倍数。N 必须是 256 的倍数，K 必须是 128 的倍数。
 
 #### `marlin_fp8_contiguous_weight`
 
