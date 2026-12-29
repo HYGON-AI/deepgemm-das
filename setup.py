@@ -935,6 +935,9 @@ def _get_megamoe_extension(target_archs: Sequence[str]):
     build_w4a8_mls = 'gfx938' in target_archs and (
         os.environ.get('DG_MEGA_BUILD_W4A8_MLS', '1' if build_w4a8 else '0') != '0'
     )
+    build_w4a8_gfx936 = 'gfx936' in target_archs and (
+        os.environ.get('DG_MEGA_BUILD_W4A8_GFX936', '1' if build_w4a8 else '0') != '0'
+    )
     build_wfp4a8 = 'gfx938' in target_archs and (
         os.environ.get('DG_MEGA_BUILD_WFP4A8', '1' if build_w4a8 else '0') != '0'
     )
@@ -953,7 +956,12 @@ def _get_megamoe_extension(target_archs: Sequence[str]):
             for flags in (mega_cxx, mega_nvcc):
                 flags.append(f'-D{name}={value}')
             print(f'[setup] {name}={value}')
-    for mode, enabled in (('w4a8', build_w4a8), ('w4a8_mls', build_w4a8_mls), ('wfp4a8', build_wfp4a8)):
+    for mode, enabled in (
+        ('w4a8', build_w4a8),
+        ('w4a8_mls', build_w4a8_mls),
+        ('w4a8_gfx936', build_w4a8_gfx936),
+        ('wfp4a8', build_wfp4a8),
+    ):
         for flags in (mega_cxx, mega_nvcc):
             flags.append(f'-DDG_MEGA_MEGAMOE_{mode.upper()}={int(enabled)}')
         if enabled:
@@ -961,6 +969,8 @@ def _get_megamoe_extension(target_archs: Sequence[str]):
             mega_sources.append(source)
             if mode in ('w4a8_mls', 'wfp4a8'):
                 source_archs[source] = ['gfx938']
+            elif mode == 'w4a8_gfx936':
+                source_archs[source] = ['gfx936']
             if mode == 'wfp4a8':
                 decode_src = os.path.join('csrc', 'megamoe', 'mega_moe_wfp4a8_decode.cu')
                 inst_src = os.path.join('csrc', 'megamoe', 'inst', 'inst_wfp4a8_decode.cu')

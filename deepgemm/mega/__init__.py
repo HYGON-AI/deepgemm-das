@@ -36,6 +36,8 @@ from .mega_moe import (
     w4a8_mls_build_enabled,
     w4a8_mls_enabled_for_config,
     set_megamoe_w4a8_mls_max_tokens,
+    w4a8_gfx936_build_enabled,
+    w4a8_gfx936_enabled_for_config,
     w4a8_hang_fix_enabled_for_config,
 )
 
@@ -59,5 +61,7 @@ __all__ = [
     "w4a8_mls_build_enabled",
     "w4a8_mls_enabled_for_config",
     "set_megamoe_w4a8_mls_max_tokens",
+    "w4a8_gfx936_build_enabled",
+    "w4a8_gfx936_enabled_for_config",
     "w4a8_hang_fix_enabled_for_config",
 ]
