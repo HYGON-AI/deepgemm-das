@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: MIT
 
-#include "../../gfx936_gfx938_shared/mega_mhc/mega_mhc_main_m1_h64.cuh"
+#include "mega_mhc_main_m1_h64.cuh"
 
 namespace deepgemm::mega_mhc
 {
@@ -21,7 +21,7 @@ namespace deepgemm::mega_mhc
           <<<grid_main, kNumThreads, 0, stream>>>(main);
   }
 
-  void launch_gfx936_m1_h64(const MainParams &main, dim3 grid, hipStream_t stream,
+  void launch_m1_h64(const MainParams &main, dim3 grid, hipStream_t stream,
                             bool shifted)
   {
     const bool has_tail = main.hidden % kM1H64ColsFull != 0;
