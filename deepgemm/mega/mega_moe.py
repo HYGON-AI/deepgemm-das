@@ -396,6 +396,59 @@ def w4a8_mls_enabled_for_config(
     return True
 
 
+# ---------------------------------------------------------------------------
+# W4A8 gfx936 prefill backend selection.
+#
+# Controlled by DG_W4A8_GFX936 ("1" = force ON, "0" = force OFF, unset = auto).
+# Supports (5120, 2304, topk=6/3) and (1536, 1536, topk=16) across dynamic
+# EP=1..32, epr<=128, E<=1024, T_max<=131072.
+# ---------------------------------------------------------------------------
+def w4a8_gfx936_build_enabled(tile256: bool = True) -> bool:
+    if not tile256 or not _MEGA_EXT_AVAILABLE or not hasattr(_C, "w4a8_gfx936_launch"):
+        return False
+    if not _mega_arch_supported(("gfx936",)):
+        return False
+    env = os.environ.get("DG_W4A8_GFX936")
+    if env is not None and env.strip() != "":
+        if env.strip() not in ("0", "1"):
+            raise ValueError(f"DG_W4A8_GFX936 must be 0 or 1, got {env!r}")
+        return env.strip() == "1"
+    if os.environ.get("W4A8_BM", "").strip() in ("16", "32"):
+        return False
+    if os.environ.get("W4A8_L1_LAYOUT", "").strip() == "plain":
+        return False
+    return True
+
+
+def w4a8_gfx936_enabled_for_config(
+    num_experts: int,
+    num_max_tokens_per_rank: int,
+    num_topk: int,
+    hidden: int,
+    intermediate_hidden: int,
+    num_ranks: int,
+) -> bool:
+    if not w4a8_gfx936_build_enabled(tile256=True):
+        return False
+    h = int(hidden)
+    ih = int(intermediate_hidden)
+    topk = int(num_topk)
+    shape_ok = (
+        (h == 5120 and ih == 2304 and topk in (6, 3))
+        or (h == 1536 and ih == 1536 and topk == 16)
+    )
+    if not shape_ok:
+        return False
+    if not (1 <= num_ranks <= 32 and num_experts > 0 and num_experts % num_ranks == 0):
+        return False
+    epr = num_experts // num_ranks
+    if not (1 <= epr <= 128 and num_experts <= 1024):
+        return False
+    if not (1 <= num_max_tokens_per_rank <= 131072):
+        return False
+    return True
+
+
 def _w4a8_hang_fix_shape_supported(
     num_experts: int,
     num_topk: int,
@@ -546,6 +599,7 @@ class SymmBuffer:
     ):
         self._w4a8_hang_fix = None
         self._w4a8_mls = None
+        self._w4a8_gfx936 = None
         _require_mega_support(mode)
         if not _is_hip_backend():
             raise RuntimeError("deepgemm.mega is the HIP/HCU MegaMoE package")
@@ -567,9 +621,22 @@ class SymmBuffer:
                 num_ranks=group.size(),
             )
         )
+        use_w4a8_gfx936 = (
+            mode == "w4a8"
+            and not _w4a8_hang_fix_slot
+            and not use_w4a8_mls
+            and w4a8_gfx936_enabled_for_config(
+                num_experts=num_experts,
+                num_max_tokens_per_rank=num_max_tokens_per_rank,
+                num_topk=num_topk,
+                hidden=hidden,
+                intermediate_hidden=intermediate_hidden,
+                num_ranks=group.size(),
+            )
+        )
         self.combine_dtype: Optional[str] = None
-        if combine_dtype is not None and not use_w4a8_mls:
-            raise ValueError("combine_dtype is only supported for W4A8 MLS prefill")
+        if combine_dtype is not None and not (use_w4a8_mls or use_w4a8_gfx936):
+            raise ValueError("combine_dtype is only supported for W4A8 MLS or W4A8 gfx936 prefill")
         wfp4a8_decode_env = os.environ.get("DG_MEGA_WFP4A8_DECODE", "").strip()
         if wfp4a8_decode_env not in ("", "0", "1"):
             raise ValueError(f"DG_MEGA_WFP4A8_DECODE must be 0 or 1, got {wfp4a8_decode_env!r}")
@@ -641,12 +708,12 @@ class SymmBuffer:
                     )
             else:
                 get_symm_buffer_size = getattr(_C, "get_symm_buffer_size_for_w4a8_mega_moe", None)
-                if not use_w4a8_mls and get_symm_buffer_size is None:
+                if not (use_w4a8_mls or use_w4a8_gfx936) and get_symm_buffer_size is None:
                     raise RuntimeError(
                         "W4A8 MegaMoE is not in this build. Rebuild without "
                         "DG_MEGA_BUILD_W4A8=0."
                     )
-            if not use_w4a8_mls:
+            if not (use_w4a8_mls or use_w4a8_gfx936):
                 supported = (hidden, intermediate_hidden) in ((5120, 2304), (6144, 2048))
                 if not supported:
                     raise ValueError(
@@ -698,6 +765,12 @@ class SymmBuffer:
             dtype = DEFAULT_COMBINE_DTYPE if combine_dtype is None else combine_dtype
             self._w4a8_mls = W4A8Mls(self, _C, peer_memory_mode, dtype)
             self.combine_dtype = self._w4a8_mls.combine_dtype
+            return
+        if use_w4a8_gfx936:
+            from ._w4a8_gfx936 import DEFAULT_COMBINE_DTYPE, W4A8Gfx936
+            dtype = DEFAULT_COMBINE_DTYPE if combine_dtype is None else combine_dtype
+            self._w4a8_gfx936 = W4A8Gfx936(self, _C, peer_memory_mode, dtype)
+            self.combine_dtype = self._w4a8_gfx936.combine_dtype
             return
 
         # 1. Compute buffer sizes
@@ -842,6 +915,15 @@ class SymmBuffer:
         if mls is not None:
             mls.destroy()
             self._w4a8_mls = None
+            self.handle = None
+            self.buffer = None
+            self.local_buffer = None
+            self.group = None
+            return
+        g936 = getattr(self, "_w4a8_gfx936", None)
+        if g936 is not None:
+            g936.destroy()
+            self._w4a8_gfx936 = None
             self.handle = None
             self.buffer = None
             self.local_buffer = None
@@ -1222,6 +1304,32 @@ def transform_weights_for_mega_moe(
                         l1_w, l1_sf, l2_w, l2_sf
                     )
                     return (w13_ob, w13s_ob), (w2_ob, w2s_ob)
+            if (
+                w4a8_gfx936_build_enabled(tile256=tile256)
+                and isinstance(packed[0], tuple)
+                and isinstance(packed[1], tuple)
+            ):
+                l1_w, l1_sf = packed[0]
+                l2_w, l2_sf = packed[1]
+                g936_shape_ok = (
+                    l1_w.dim() == 3
+                    and l2_w.dim() == 3
+                    and l1_w.shape[1] % 2 == 0
+                    and l2_w.shape[1] == l1_w.shape[2] * 2
+                    and l2_w.shape[2] * 2 == l1_w.shape[1] // 2
+                    and (l1_w.shape[2] * 2, l1_w.shape[1] // 2) in ((5120, 2304), (1536, 1536))
+                )
+                if (
+                    g936_shape_ok
+                    and l1_w.is_cuda
+                    and l2_w.device == l1_w.device
+                    and l1_sf is not None
+                    and l2_sf is not None
+                ):
+                    w13_t, w13s_t, w2_t, w2s_t = _C.w4a8_gfx936_repack_weights(
+                        l1_w, l1_sf, l2_w, l2_sf
+                    )
+                    return (w13_t, w13s_t), (w2_t, w2s_t)
             return packed
         if not tile256:
             return packed
@@ -1618,6 +1726,39 @@ def _w4a8_mls_repack_cached(
     return repacked
 
 
+_W4A8_GFX936_REPACK_CACHE: dict = {}
+_W4A8_GFX936_REPACK_KEYS: list = []
+
+
+def _w4a8_gfx936_repack_cached(
+    l1_w: torch.Tensor, l1_sf: torch.Tensor,
+    l2_w: torch.Tensor, l2_sf: torch.Tensor,
+):
+    """Fallback one-time repack cache when 3D HIPC N32 weights are passed to W4A8 gfx936."""
+    key = (
+        l1_w.data_ptr(), -1 if l1_w.is_inference() else l1_w._version, tuple(l1_w.shape),
+        l1_sf.data_ptr(), -1 if l1_sf.is_inference() else l1_sf._version,
+        l2_w.data_ptr(), -1 if l2_w.is_inference() else l2_w._version, tuple(l2_w.shape),
+        l2_sf.data_ptr(), -1 if l2_sf.is_inference() else l2_sf._version,
+    )
+    entry = _W4A8_GFX936_REPACK_CACHE.get(key)
+    if entry is not None:
+        refs, cached = entry
+        if (refs[0]() is l1_w and refs[1]() is l1_sf
+                and refs[2]() is l2_w and refs[3]() is l2_sf):
+            return cached
+        _W4A8_GFX936_REPACK_CACHE.pop(key, None)
+    repacked = _C.w4a8_gfx936_repack_weights(l1_w, l1_sf, l2_w, l2_sf)
+    _W4A8_GFX936_REPACK_CACHE[key] = (
+        (weakref.ref(l1_w), weakref.ref(l1_sf), weakref.ref(l2_w), weakref.ref(l2_sf)),
+        repacked,
+    )
+    _W4A8_GFX936_REPACK_KEYS.append(key)
+    while len(_W4A8_GFX936_REPACK_KEYS) > 4:
+        _W4A8_GFX936_REPACK_CACHE.pop(_W4A8_GFX936_REPACK_KEYS.pop(0), None)
+    return repacked
+
+
 def _w4a8_mega_moe(
     y: torch.Tensor,
     l1_weights,
@@ -1704,6 +1845,38 @@ def _w4a8_mega_moe(
             return
         raise ValueError(
             "W4A8 MLS expects 5D U1_OFFSET_BIN or 3D HIPC N32 weights from "
+            "transform_weights_for_mega_moe(mode='w4a8')"
+        )
+
+    g936 = getattr(sym_buffer, "_w4a8_gfx936", None)
+    if g936 is not None:
+        if combine_dtype is not None:
+            from ._w4a8_gfx936 import normalize_combine_dtype
+            combine_dtype = normalize_combine_dtype(combine_dtype)
+            if combine_dtype != g936.combine_dtype:
+                raise ValueError(
+                    f"combine_dtype={combine_dtype!r} conflicts with SymmBuffer "
+                    f"combine_dtype={g936.combine_dtype!r}"
+                )
+        if num_experts != sym_buffer.num_experts or num_topk != sym_buffer.num_topk:
+            raise ValueError("W4A8 gfx936 launch must match the buffer expert/topk configuration")
+        if l1_weights.dim() == 5 and l2_weights.dim() == 5:
+            g936.launch(
+                y, l1_weights, l2_weights, l1_weights_sf, l2_weights_sf,
+                activation_clamp, fast_math,
+            )
+            return
+        if l1_weights.dim() == 3 and l2_weights.dim() == 3:
+            w13_t, w13s_t, w2_t, w2s_t = _w4a8_gfx936_repack_cached(
+                l1_weights, l1_weights_sf, l2_weights, l2_weights_sf
+            )
+            g936.launch(
+                y, w13_t, w2_t, w13s_t, w2s_t,
+                activation_clamp, fast_math,
+            )
+            return
+        raise ValueError(
+            "W4A8 gfx936 expects 5D Tile-Major or 3D HIPC N32 weights from "
             "transform_weights_for_mega_moe(mode='w4a8')"
         )
 
@@ -2115,6 +2288,10 @@ def mega_moe_preprocess(
         mls = getattr(sym_buffer, "_w4a8_mls", None)
         if mls is not None:
             mls.preprocess(x_bf16, topk_idx, topk_weights, int(num_tokens))
+            return
+        g936 = getattr(sym_buffer, "_w4a8_gfx936", None)
+        if g936 is not None:
+            g936.preprocess(x_bf16, topk_idx, topk_weights, int(num_tokens))
             return
         hang_fix = getattr(sym_buffer, "_w4a8_hang_fix", None)
         if hang_fix is not None:
