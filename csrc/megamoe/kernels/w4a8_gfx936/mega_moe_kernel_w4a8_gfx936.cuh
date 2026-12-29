@@ -1746,7 +1746,13 @@ __global__ void w4a8_gfx936_k3_combine_and_retire(
                 }
                 #pragma unroll
                 for (int k = 0; k < kTopk; ++k) {
-                    k3_accum_bf16x16(acc, q0[k], q1[k], ww[k]);
+                    asm volatile("" : "+v"(ww[k]), "+v"(q0[k]), "+v"(q1[k]) :: "memory");
+                }
+                #pragma unroll
+                for (int k = 0; k < kTopk; ++k) {
+                    if (ww[k] != 0.0f) {
+                        k3_accum_bf16x16(acc, q0[k], q1[k], ww[k]);
+                    }
                 }
             } else {
                 for (int k0 = 0; k0 < kTopk; k0 += 4) {
@@ -1761,7 +1767,13 @@ __global__ void w4a8_gfx936_k3_combine_and_retire(
                     }
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) {
-                        k3_accum_bf16x16(acc, q0[i], q1[i], ww[i]);
+                        asm volatile("" : "+v"(ww[i]), "+v"(q0[i]), "+v"(q1[i]) :: "memory");
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        if (ww[i] != 0.0f) {
+                            k3_accum_bf16x16(acc, q0[i], q1[i], ww[i]);
+                        }
                     }
                 }
             }
@@ -1770,16 +1782,23 @@ __global__ void w4a8_gfx936_k3_combine_and_retire(
                                  + int64_t(tok) * (int64_t(kTopk) * kH) + col;
             const float*  tok_sc = my_sc + int64_t(tok) * (int64_t(kTopk) * kNBlk) + blk;
             if constexpr (kTopk <= 6) {
-                float eff_w[kTopk];
+                float ww[kTopk], sc[kTopk];
                 intx4 qv[kTopk];
                 #pragma unroll
                 for (int k = 0; k < kTopk; ++k) {
-                    eff_w[k] = tok_w[k] * tok_sc[k * kNBlk];
-                    qv[k]    = *reinterpret_cast<const intx4*>(tok_q + int64_t(k) * kH);
+                    ww[k] = tok_w[k];
+                    sc[k] = tok_sc[k * kNBlk];
+                    qv[k] = *reinterpret_cast<const intx4*>(tok_q + int64_t(k) * kH);
                 }
                 #pragma unroll
                 for (int k = 0; k < kTopk; ++k) {
-                    k3_accum_quant16<kComb>(acc, qv[k], eff_w[k], s_fp8_lut);
+                    asm volatile("" : "+v"(ww[k]), "+v"(sc[k]), "+v"(qv[k]) :: "memory");
+                }
+                #pragma unroll
+                for (int k = 0; k < kTopk; ++k) {
+                    if (ww[k] != 0.0f) {
+                        k3_accum_quant16<kComb>(acc, qv[k], ww[k] * sc[k], s_fp8_lut);
+                    }
                 }
             } else {
                 float wA[4], wB[4], scA[4], scB[4];
@@ -1809,7 +1828,9 @@ __global__ void w4a8_gfx936_k3_combine_and_retire(
                     __builtin_amdgcn_sched_barrier(0);
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) {
-                        k3_accum_quant16<kComb>(acc, qA[i], wA[i] * scA[i], s_fp8_lut);
+                        if (wA[i] != 0.0f) {
+                            k3_accum_quant16<kComb>(acc, qA[i], wA[i] * scA[i], s_fp8_lut);
+                        }
                     }
                     asm volatile("s_waitcnt vmcnt(0)\n"
                                  : "+v"(wB[0]),  "+v"(wB[1]),  "+v"(wB[2]),  "+v"(wB[3]),
@@ -1818,7 +1839,9 @@ __global__ void w4a8_gfx936_k3_combine_and_retire(
                     __builtin_amdgcn_sched_barrier(0);
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) {
-                        k3_accum_quant16<kComb>(acc, qB[i], wB[i] * scB[i], s_fp8_lut);
+                        if (wB[i] != 0.0f) {
+                            k3_accum_quant16<kComb>(acc, qB[i], wB[i] * scB[i], s_fp8_lut);
+                        }
                     }
                 }
             }

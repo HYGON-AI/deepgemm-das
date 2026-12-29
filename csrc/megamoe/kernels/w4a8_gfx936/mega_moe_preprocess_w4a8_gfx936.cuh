@@ -124,14 +124,19 @@ void w4a8_gfx936_preprocess_wave_kernel(
             ge = static_cast<int64_t>(static_cast<const int32_t*>(topk_idx)[roff]);
         }
         out_idx[roff] = ge;
-        if (ge >= 0 && ge < num_experts) {
+        const bool valid_ge = (ge >= 0 && ge < num_experts);
+        if (valid_ge) {
             atomicAdd(&loc->send_cnt[ge], 1u);
         }
-        if constexpr (TopkWeightsBf16) {
-            out_w[roff] = prep_bf16_to_f32(static_cast<const uint16_t*>(topk_weights)[roff]);
-        } else {
-            out_w[roff] = static_cast<const float*>(topk_weights)[roff];
+        float rw = 0.0f;
+        if (valid_ge) {
+            if constexpr (TopkWeightsBf16) {
+                rw = prep_bf16_to_f32(static_cast<const uint16_t*>(topk_weights)[roff]);
+            } else {
+                rw = static_cast<const float*>(topk_weights)[roff];
+            }
         }
+        out_w[roff] = rw;
     }
 
     const uint16_t* xrow = x_bf16 + int64_t(row) * kH;
