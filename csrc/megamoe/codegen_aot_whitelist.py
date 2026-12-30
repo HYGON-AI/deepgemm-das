@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Config-driven AOT whitelist generator for MegaMoE Tune (kSpecHash pruning).
 
 Scans deepgemm/mega/configs/**/*.json (both primary and fallbacks entries),

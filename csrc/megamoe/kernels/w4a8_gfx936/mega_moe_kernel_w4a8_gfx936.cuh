@@ -3,7 +3,7 @@
 
 #pragma once
 
-// Multi-kernel W4A8 MegaMoE prefill pipeline for Hygon DCU gfx936:
+// Multi-kernel W4A8 MegaMoE prefill pipeline for Hygon HCU gfx936:
 //   - K1:  Routing, P2P input pull, L1 GEMM + SwiGLU, and channel-wise requantization
 //   - K2:  L2 GEMM and P2P combine scatter (Int8 / Fp8 / Bf16)
 //   - K2b: P2P combine scale push + cross-rank barrier 1 (Int8 / Fp8)
@@ -24,6 +24,7 @@
 
 #include "../w4a8/hipc_w4a8/w4a8_intrinsics.h"
 #include "buffer_layout_w4a8_gfx936.cuh"
+#include "packed_math.cuh"
 
 namespace deep_gemm::mega::w4a8_gfx936 {
 
@@ -32,11 +33,6 @@ using float2_t = float __attribute__((ext_vector_type(2)));
 // ============================================================================
 // Low-level gfx936 ISA & Math Primitives
 // ============================================================================
-__device__ __forceinline__ float2 gfx936_pk_mul_f32(float2 a, float2 b) {
-    asm volatile("v_pk_mul_f32 %0, %0, %1" : "+v"(a) : "v"(b));
-    return a;
-}
-
 __device__ __forceinline__ vec4_uint make_plain_rsrc(const void* ptr, uint32_t num_bytes) {
     const uint64_t p = reinterpret_cast<uint64_t>(ptr);
     vec4_uint r;

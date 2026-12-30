@@ -85,7 +85,9 @@ python3 op_test/mega_tune/driver.py \
 - `--only-cases name1,name2`：只跑 YAML 里指定的几个用例。
 - `--adaptive-anchors`：Token 档位很多时开启，先测几个关键点，只有发现换核拐点时才加密测试中间档位，省时间。
 - `--check-rank-imbalance`：顺便测一下“某张卡分到 0 个 Token”的极端情况，确保不会卡死或出 NaN。
-- `--candidate-timeout 60`：单个候选超过 60 秒没动静就自动杀掉记为超时，然后继续测下一个。
+- 默认按设备编号检查两次利用率。设备繁忙时可用 `--wait-gpu-idle` 等待。采样失败或缺卡会报错，确认设备空闲后可显式用 `--skip-idle-check` 跳过。
+- `--startup-timeout 300` 控制首次心跳和每个 Token 档位的准备超时，单位为秒。
+- `--candidate-timeout 60` 控制候选执行和退出超时，单位为秒。只有有效的候选心跳超时才记录 `TIMEOUT_HANG` 并自动续测。启动、准备、退出或心跳丢失导致的超时会终止任务并报错。
 - `--emit-only`：不跑 GPU，直接用目录里已有的 `raw_results.csv` 重新生成 JSON 和报告。
 - `--no-prune`：关闭寄存器溢出、分块利用率和首轮性能筛选。所有 rank 仍须满足 CTA 驻留要求，以免全网格同步挂起。
 
