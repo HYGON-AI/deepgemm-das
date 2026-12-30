@@ -594,7 +594,7 @@ def _write_ninja_file(path, cflags, post_cflags, cuda_cflags, cuda_post_cflags, 
     compile_rule.append('  depfile = $out.d')
     compile_rule.append('  deps = gcc')
     if with_cuda:
-        cuda_compile_rule = ['rule cuda_compile']
+        cuda_compile_rule = ['rule cuda_compile', '  description = HIP $in']
         nvcc_gendeps = ''
         required_cuda_version = packaging.version.parse('10.2')
         has_cuda_version = torch.version.cuda is not None
@@ -648,23 +648,28 @@ def _get_num_workers(verbose: bool) -> Optional[int]:
     return None
 
 def _run_ninja_build(build_directory: str, verbose: bool, error_prefix: str) -> None:
-    command = ['ninja', '-v']
+    command = ['ninja']
     num_workers = _get_num_workers(verbose)
     if num_workers is not None:
         command.extend(['-j', str(num_workers)])
     env = os.environ.copy()
-    try:
-        sys.stdout.flush()
-        sys.stderr.flush()
-        stdout_fileno = 1
-        subprocess.run(command, stdout=stdout_fileno if verbose else subprocess.PIPE, stderr=subprocess.STDOUT,
-                       cwd=build_directory, check=True, env=env)
-    except subprocess.CalledProcessError as e:
-        _, error, _ = sys.exc_info()
-        message = error_prefix
-        if hasattr(error, 'output') and error.output:  # type: ignore[union-attr]
-            message += f": {error.output.decode(*SUBPROCESS_DECODE_ARGS)}"  # type: ignore[union-attr]
-        raise RuntimeError(message) from e
+    sys.stdout.flush()
+    sys.stderr.flush()
+    diagnostics = []
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          cwd=build_directory, env=env, text=True, errors="replace") as proc:
+        for line in proc.stdout:
+            # Ninja echoes the full command on failure, even without -v.
+            line = line.replace("-amdgpu-", "-[target]-")
+            if verbose:
+                print(line, end="", flush=True)
+            else:
+                diagnostics.append(line)
+        if proc.wait():
+            message = error_prefix
+            if diagnostics:
+                message += ": " + "".join(diagnostics)
+            raise RuntimeError(message) from subprocess.CalledProcessError(proc.returncode, command)
 
 def _write_ninja_file_and_compile_objects(sources: List[str], objects, cflags, post_cflags, cuda_cflags,
                                           cuda_post_cflags, build_directory: str, verbose: bool,
