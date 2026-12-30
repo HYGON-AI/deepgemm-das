@@ -16,6 +16,7 @@
 
 #include <torch/python.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAFunctions.h>
 #include <hip/hip_runtime.h>
 
 #include "kernels/w4a8_gfx936/buffer_layout_w4a8_gfx936.cuh"
@@ -41,10 +42,12 @@ static void require_gfx936_arch() {
                 "W4A8 gfx936 MegaMoE requires gfx936, got ", arch);
 }
 
-static bool is_supported_gfx936_shape(int hidden, int ih, int topk) {
-    if (hidden == 5120 && ih == 2304 && (topk == 6 || topk == 3)) return true;
-    if (hidden == 1536 && ih == 1536 && topk == 16) return true;
-    return false;
+// The slot and preprocess bindings do not receive IH. Each supported (H, topk)
+// pair has a single intermediate width.
+static int gfx936_intermediate_width(int hidden, int topk) {
+    if (hidden == 5120 && (topk == 6 || topk == 3)) return 2304;
+    if (hidden == 1536 && topk == 16) return 1536;
+    return 0;
 }
 
 static void check_gfx936_topology(
@@ -61,7 +64,7 @@ static void check_gfx936_topology(
                 "W4A8 gfx936 supports up to ", kMaxETot, " total experts, got ", num_experts);
     TORCH_CHECK(t_max >= 1 && t_max <= 131072,
                 "W4A8 gfx936 supports num_max_tokens_per_rank in [1, 131072], got ", t_max);
-    TORCH_CHECK(is_supported_gfx936_shape(hidden, ih, num_topk),
+    TORCH_CHECK(ih > 0 && ih == gfx936_intermediate_width(hidden, num_topk),
                 "W4A8 gfx936 supports (H=5120, IH=2304, topk=6/3) and "
                 "(H=1536, IH=1536, topk=16), got H=", hidden,
                 " IH=", ih, " topk=", num_topk);
@@ -122,6 +125,25 @@ w4a8_gfx936_allocate_cached_ipc_buffer(int64_t num_bytes)
     return {tensor, reinterpret_cast<int64_t>(raw), handle_bytes};
 }
 
+// The header holds pointers into separate IPC slots. Only the local workspace
+// layout describes the allocation backing local_buf.
+static LocalWorkOffsets check_local_work(
+    const torch::Tensor& local_buf, int num_ranks, int num_experts, int t_max,
+    int num_topk, int hidden, int ih)
+{
+    check_gfx936_topology(num_ranks, num_experts, t_max, num_topk, hidden, ih);
+    TORCH_CHECK(local_buf.is_cuda() && local_buf.get_device() == c10::cuda::current_device() &&
+                local_buf.is_contiguous(), "local_buf must be contiguous on the current CUDA device");
+    const auto offsets = LocalWorkOffsets::compute(
+        num_ranks, num_experts / num_ranks, t_max, num_topk, hidden, ih);
+    const auto bytes = local_buf.nbytes();
+    TORCH_CHECK(bytes >= offsets.total_bytes,
+                "local_buf too small: need ", offsets.total_bytes, " bytes, got ", bytes);
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(local_buf.data_ptr()) % alignof(LocalWorkHeader) == 0,
+                "local_buf must be aligned to ", alignof(LocalWorkHeader), " bytes");
+    return offsets;
+}
+
 static pybind11::dict w4a8_gfx936_init_local_work(
     torch::Tensor local_buf,
     int64_t slot0_my_u_ptr,
@@ -141,19 +163,13 @@ static pybind11::dict w4a8_gfx936_init_local_work(
     int hidden,
     int ih)
 {
-    check_gfx936_topology(num_ranks, num_experts, t_max, num_topk, hidden, ih);
-    TORCH_CHECK(local_buf.is_cuda() && local_buf.is_contiguous(),
-                "local_buf must be a contiguous CUDA tensor");
-    TORCH_CHECK(slot0_peers_u_ptrs.is_cuda() && slot1_peers_u_ptrs.is_cuda() &&
-                slot0_peers_c_ptrs.is_cuda() && slot1_peers_c_ptrs.is_cuda() &&
-                peers_mb_ptrs.is_cuda(),
-                "W4A8 gfx936 peer pointer tables must be on CUDA");
-    const uint32_t epr = static_cast<uint32_t>(num_experts / num_ranks);
-    const auto l_off = LocalWorkOffsets::compute(num_ranks, epr, t_max, num_topk, hidden, ih);
-    const uint64_t avail = static_cast<uint64_t>(local_buf.numel()) *
-                           static_cast<uint64_t>(local_buf.element_size());
-    TORCH_CHECK(avail >= l_off.total_bytes,
-                "local_buf too small: need ", l_off.total_bytes, " bytes, got ", avail);
+    const auto l_off = check_local_work(local_buf, num_ranks, num_experts, t_max, num_topk, hidden, ih);
+    for (const auto* table : {&slot0_peers_u_ptrs, &slot1_peers_u_ptrs, &slot0_peers_c_ptrs,
+                              &slot1_peers_c_ptrs, &peers_mb_ptrs}) {
+        TORCH_CHECK(table->device() == local_buf.device() && table->is_contiguous() &&
+                    table->scalar_type() == torch::kInt64 && table->numel() >= num_ranks,
+                    "W4A8 peer tables require one contiguous int64 pointer per rank on the local device");
+    }
 
     auto* base = static_cast<uint8_t*>(local_buf.data_ptr());
     LocalWorkHeader hdr{};
@@ -197,6 +213,8 @@ w4a8_gfx936_slice_uncached_slot(
     torch::Tensor slot_buf,
     int num_ranks, int num_experts, int t_max, int num_topk, int hidden)
 {
+    check_gfx936_topology(num_ranks, num_experts, t_max, num_topk, hidden,
+                          gfx936_intermediate_width(hidden, num_topk));
     TORCH_CHECK(slot_buf.is_cuda() && slot_buf.is_contiguous(),
                 "slot_buf must be a contiguous CUDA tensor");
     const uint32_t epr = static_cast<uint32_t>(num_experts / num_ranks);
@@ -298,10 +316,8 @@ static void w4a8_gfx936_prepare_and_preprocess(
     require_gfx936_arch();
     TORCH_CHECK(num_tokens >= 0 && num_tokens <= t_max,
                 "num_tokens=", num_tokens, " out of [0, ", t_max, "]");
-    TORCH_CHECK(num_ranks >= 1 && num_ranks <= kMaxRanks &&
-                num_experts > 0 && (num_experts % num_ranks) == 0 &&
-                num_experts <= kMaxETot && num_topk >= 1 && num_topk <= kMaxTopk,
-                "W4A8 gfx936 invalid topology");
+    check_local_work(local_buf, num_ranks, num_experts, t_max, num_topk, hidden,
+                     gfx936_intermediate_width(hidden, num_topk));
     TORCH_CHECK(x_bf16.is_cuda() && x_bf16.is_contiguous() && x_bf16.scalar_type() == torch::kBFloat16,
                 "x_bf16 must be contiguous BF16 on CUDA");
     TORCH_CHECK(topk_idx.is_cuda() && topk_idx.is_contiguous() &&
@@ -310,7 +326,8 @@ static void w4a8_gfx936_prepare_and_preprocess(
     TORCH_CHECK(topk_weights.is_cuda() && topk_weights.is_contiguous() &&
                 (topk_weights.scalar_type() == torch::kFloat32 || topk_weights.scalar_type() == torch::kBFloat16),
                 "topk_weights must be contiguous float32/bf16 on CUDA");
-    TORCH_CHECK(local_buf.is_cuda(), "W4A8 gfx936 local_buf must be on CUDA");
+    TORCH_CHECK(x_bf16.device() == local_buf.device() && topk_idx.device() == local_buf.device() &&
+                topk_weights.device() == local_buf.device(), "preprocess inputs must share local_buf device");
     TORCH_CHECK(x_bf16.dim() == 2 && x_bf16.size(0) >= num_tokens && x_bf16.size(1) == hidden,
                 "x_bf16 shape mismatch");
     TORCH_CHECK(topk_idx.dim() == 2 && topk_idx.size(0) >= num_tokens && topk_idx.size(1) == num_topk,
@@ -465,9 +482,12 @@ static void w4a8_gfx936_launch(
                 w2s_div16.is_cuda() && w2s_div16.is_contiguous() && w2s_div16.scalar_type() == torch::kFloat32,
                 "W4A8 gfx936 requires contiguous float32 scales on CUDA");
 
+    const int ih = static_cast<int>(w13_tmaj.size(1)) / 2;
+    check_local_work(local_buf, num_ranks, num_experts, t_max, num_topk, hidden, ih);
+    TORCH_CHECK(y.device() == local_buf.device() && w13_tmaj.device() == local_buf.device() &&
+                w2_tmaj.device() == local_buf.device() && w13s_tmaj.device() == local_buf.device() &&
+                w2s_div16.device() == local_buf.device(), "launch tensors must share local_buf device");
     const int epr = num_experts / num_ranks;
-    const int ih  = static_cast<int>(w13_tmaj.size(1)) / 2;
-    check_gfx936_topology(num_ranks, num_experts, t_max, num_topk, hidden, ih);
     TORCH_CHECK(w13_tmaj.size(0) == epr && w13_tmaj.size(1) == 2 * ih && w13_tmaj.size(2) == hidden / 2 &&
                 w2_tmaj.size(0) == epr && w2_tmaj.size(1) == hidden && w2_tmaj.size(2) == ih / 2,
                 "W4A8 gfx936 weight dimensions do not match model shape");

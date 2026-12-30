@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """PyTorch reference for channelwise WFP4A8 decode."""
 
 import torch

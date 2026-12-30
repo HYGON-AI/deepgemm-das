@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Stateless Tier-1 InitContract policy resolver & layout fingerprint helpers.
 
 Resolves immutable initialization contracts (weight_layout, buffer_layout) consistently

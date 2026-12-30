@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 // Standalone C++17 unit test for MegaMoE Tune KernelDescriptor <-> kernel_id
 // bijection and 64-bit FNV-1a kSpecHash uniqueness across representative kernel descriptors.
 //
@@ -70,6 +73,20 @@ int main() {
         }
     }
     assert(!cu_mask_matches(kCuMask64Or72, 80));
+
+    // _pf is the canonical spelling of the two independent bits together.
+    const std::string plain = "decode_phased.m16k128_n128x256_w4_s2_c3";
+    const char* suffixes[] = {"", "_ps", "_fc", "_pf"};
+    for (uint32_t flags = 0; flags <= kTraitPackFused; ++flags) {
+        auto desc = parse_kernel_id(plain);
+        desc.traits = flags;
+        const auto id = format_kernel_id(desc);
+        assert(id == plain + suffixes[flags]);
+        assert(parse_kernel_id(id) == desc);
+    }
+    const auto combined = parse_kernel_id(plain + "_ps_fc");
+    assert(format_kernel_id(combined) == plain + "_pf");
+    assert(hash_kernel_descriptor(combined) == hash_kernel_descriptor(parse_kernel_id(plain + "_pf")));
 
     // Out-of-range values used to alias legal descriptors after narrowing.
     for (const char* id : {"wfp4a8_decode.m65552k128_n256x256_w4_s2_c4",

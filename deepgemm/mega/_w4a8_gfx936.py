@@ -95,6 +95,7 @@ class W4A8Gfx936:
         )
 
         self.owner = weakref.ref(owner)
+        self._layout = self._layout_key(owner)
         self.native = native
         self.group = group
         self.rank = rank
@@ -232,6 +233,18 @@ class W4A8Gfx936:
             self.destroy()
             raise
 
+    @staticmethod
+    def _layout_key(owner):
+        return (owner.num_experts, owner.num_max_tokens_per_rank, owner.num_topk,
+                owner.hidden, owner.intermediate_hidden)
+
+    def _checked_owner(self):
+        owner = self.owner()
+        if (owner is None or self.local_buffer is None or self.local_buffer.data_ptr() != self.local_ptr
+                or self._layout_key(owner) != self._layout):
+            raise RuntimeError("W4A8 workspace or model dimensions changed after initialization")
+        return owner
+
     def preprocess(
         self,
         x_bf16: torch.Tensor,
@@ -242,7 +255,7 @@ class W4A8Gfx936:
         if self.pending:
             raise RuntimeError("W4A8 gfx936 requires one fp8_mega_moe launch after each preprocess")
         stream = torch.cuda.current_stream().cuda_stream
-        owner = self.owner()
+        owner = self._checked_owner()
 
         self.native.w4a8_gfx936_prepare_and_preprocess(
             x_bf16,
@@ -282,7 +295,7 @@ class W4A8Gfx936:
         if torch.cuda.current_stream().cuda_stream != self.pending_stream:
             raise RuntimeError("W4A8 gfx936 preprocess and launch must use the same CUDA stream")
 
-        owner = self.owner()
+        owner = self._checked_owner()
         self.native.w4a8_gfx936_launch(
             y,
             w13_tmaj,

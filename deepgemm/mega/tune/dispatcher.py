@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """In-memory MegaMoE kernel tactic dispatcher (no hot-path I/O or dict parsing).
 
 Constructed once on SymmBuffer initialization:
@@ -417,9 +420,7 @@ class MegaMoeDispatcher:
                 bucket_map: Dict[float, Optional[MoeTactic]] = {}
                 has_any_valid = False
                 for k_str, item in raw_buckets.items():
-                    if not isinstance(item, dict):
-                        continue
-                    tactic = self._resolve_bucket_entry(item, source=source)
+                    tactic = self._resolve_bucket_entry(item, source=source) if isinstance(item, dict) else None
                     # Keep the original bucket key (None if all candidates are invalid)
                     # so select() falls through to the next table instead of clamping
                     # to a neighboring bucket in this table.

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """CI-ready regression test suite for MegaMoE Tune framework.
 
 Covers:
@@ -50,6 +53,7 @@ from megamoe_tune.policy import (
     stamp_weight_layout,
     verify_weight_layout,
 )
+import driver
 from aggregate_configs import aggregate_csv
 from worker_bench import (
     CSV_FIELDS,
@@ -443,6 +447,98 @@ class TestTuneFramework(unittest.TestCase):
                 )
                 self.assertTrue(any("arch='gfx936'" in str(w.message) for w in wlist2))
             self.assertEqual(disp3.select(4).source, "shape")
+
+    def test_non_object_preserves_bucket_boundary(self):
+        metas = _mock_metas()
+        k0, k1, _ = sorted(metas)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            folder = root / ARCH / "wfp4a8" / "ipc" / CONTRACT_WFP4A8.weight_layout
+            folder.mkdir(parents=True)
+            name = f"TK{TK}_H{H}_IH{IH}_CU{NUM_CUS}.json"
+            exact = folder / f"E{E}_EP{EP}_{name}"
+            shape = folder / name
+            shape.write_text(json.dumps({"buckets": {"1": {"kernel_id": k1}}}))
+
+            def resolve(buckets):
+                exact.write_text(json.dumps({"buckets": buckets}))
+                return MegaMoeDispatcher(
+                    contract=CONTRACT_WFP4A8, arch=ARCH, num_cus=NUM_CUS,
+                    num_experts=E, num_ranks=EP, num_topk=TK, hidden=H, intermediate_hidden=IH,
+                    num_max_tokens_per_rank=64, pool_tokens=0, ring_pool_tokens=0,
+                    kernel_metas=metas, build_launch_config=lambda qm, rt: rt, config_root=root,
+                )
+
+            for invalid in (None, 7, []):
+                for key in ("1", "2", "4"):
+                    buckets = {k: {"kernel_id": k0} for k in ("1", "2", "4")}
+                    buckets[key] = invalid
+                    disp = resolve(buckets)
+                    for k in buckets:
+                        self.assertEqual(disp.select(8 * int(k)).kernel_id, k1 if k == key else k0)
+            self.assertEqual(resolve({"1": None}).select(8).source, "shape")
+            shape.unlink()
+            self.assertEqual(resolve({"1": None, "2": {"kernel_id": k0}}).select(8).source,
+                             resolve({}).select(8).source)
+
+    def test_canonical_traits(self):
+        plain = "decode_phased.m16k128_n128x256_w4_s2_c3"
+        for flags, suffix in enumerate(("", "_ps", "_fc", "_pf")):
+            self.assertEqual(_cg_mod.parse_kernel_id(plain + suffix)["traits"], flags)
+
+    def test_idle_samples_by_device_id(self):
+        lines = "HCU[3] : HCU use (%): 6.5\nGPU[1] : GPU use (%): 0"
+        table = "HCU Temp VRAM% HCU% Dec%\n1 39C 98% 0.0% 0%\n3 36C 0% 6.5% 0%"
+        for text in (lines, table):
+            self.assertEqual(driver._parse_gpu_util(text), {1: 0, 3: 6.5})
+        with patch.dict(os.environ, HIP_VISIBLE_DEVICES="3,1"), patch.object(driver.time, "sleep"), \
+                patch.object(driver.subprocess, "check_output") as run:
+            idle = table.replace("6.5%", "0.0%")
+            run.side_effect = [lines, idle]
+            with self.assertRaisesRegex(RuntimeError, "not idle"):
+                driver._check_gpus_idle(2, False)
+            run.side_effect = [lines, idle, idle, idle]
+            driver._check_gpus_idle(2, True)
+            for failure in (FileNotFoundError(), "HCU[1] : HCU use (%): 0", "unreadable"):
+                run.side_effect = [idle, failure, failure]
+                with self.assertRaisesRegex(RuntimeError, "skip-idle-check"):
+                    driver._check_gpus_idle(2, False)
+            with self.assertRaisesRegex(RuntimeError, "distinct"):
+                driver._check_gpus_idle(3, False)
+
+    def test_watchdog_lifecycle(self):
+        args = Mock(startup_timeout=3, candidate_timeout=2)
+        base = dict(case_name="case", start_ts=1)
+        active = dict(base, stage="stage1_acc", kernel_id="k", tokens=8)
+        with tempfile.TemporaryDirectory() as td, patch.object(driver.os, "killpg") as kill, \
+                patch.object(driver.time, "sleep") as sleep, patch.object(driver.time, "monotonic") as clock:
+            path = Path(td) / "heartbeat.json"
+            proc = Mock(pid=123)
+            proc.poll.return_value = None
+            for data in (None, "{", "[]", json.dumps(dict(base, stage="prepare")),
+                         json.dumps(dict(base, stage="shutdown"))):
+                if data is not None:
+                    path.write_text(data)
+                clock.side_effect = range(5)
+                kill.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, "no active candidate"):
+                    driver._watch_worker(proc, path, "case", args)
+                kill.assert_called_once_with(proc.pid, driver.signal.SIGKILL)
+            path.write_text(json.dumps(active))
+            clock.side_effect = range(4)
+            self.assertEqual(driver._watch_worker(proc, path, "case", args), active)
+            clock.side_effect = range(4)
+            sleep.side_effect = lambda _: path.unlink(missing_ok=True)
+            with self.assertRaisesRegex(RuntimeError, "no active candidate"):
+                driver._watch_worker(proc, path, "case", args)
+            clock.side_effect = range(5)
+            kill.reset_mock()
+            proc.poll.side_effect = [None, None, None, 0]
+            proc.returncode = 0
+            path.write_text(json.dumps(active))
+            sleep.side_effect = lambda _: path.write_text(json.dumps(dict(active, start_ts=2)))
+            self.assertIsNone(driver._watch_worker(proc, path, "case", args))
+            kill.assert_not_called()
 
     def test_worker_l0_spill_l2_anchors_and_resume_validation(self):
         # L0 spill pruning

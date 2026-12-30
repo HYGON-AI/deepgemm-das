@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Multi-GPU resident worker for MegaMoE offline kernel tuning.
 
 Features:
@@ -587,6 +590,9 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
             )
 
         def _eval_token_bucket(T: int, candidate_subset: Optional[List[str]] = None) -> Optional[Tuple[str, str]]:
+            if rank == 0:
+                _write_heartbeat(hb_path, {"case_name": args.case_name, "stage": "prepare",
+                                           "tokens": T, "start_ts": time.time()})
             expected_tpe = round(float(T * world_size * topk) / float(E), 6)
 
             # L0 tile utilization gate (optional, overridable via --no-prune).
@@ -1050,12 +1056,15 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
             for T in tokens_list:
                 _eval_token_bucket(T, candidate_subset=None)
 
-        if rank == 0 and hb_path is not None and hb_path.exists():
-            hb_path.unlink(missing_ok=True)
+        if rank == 0:
+            _write_heartbeat(hb_path, {"case_name": args.case_name, "stage": "shutdown",
+                                       "start_ts": time.time()})
         sym_buf.destroy()
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
+    if rank == 0 and hb_path is not None:
+        hb_path.unlink(missing_ok=True)
 
 
 def _mp_entry(local_rank: int, world_size: int, args: argparse.Namespace) -> None:

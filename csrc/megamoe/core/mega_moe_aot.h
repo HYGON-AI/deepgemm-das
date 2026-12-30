@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 // Compile-time AOT kernel pruning gate driven by constexpr 64-bit kSpecHash.
 //
 // Build modes (controlled by setup.py via DG_MEGA_BUILD_MODE):

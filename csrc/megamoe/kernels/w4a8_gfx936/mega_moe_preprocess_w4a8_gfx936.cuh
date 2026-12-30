@@ -14,13 +14,9 @@
 
 #include "../w4a8/hipc_w4a8/w4a8_intrinsics.h"
 #include "buffer_layout_w4a8_gfx936.cuh"
+#include "packed_math.cuh"
 
 namespace deep_gemm::mega::w4a8_gfx936 {
-
-__device__ __forceinline__ float2 prep_pk_mul_f32(float2 a, float2 b) {
-    asm volatile("v_pk_mul_f32 %0, %0, %1" : "+v"(a) : "v"(b));
-    return a;
-}
 
 __device__ __forceinline__ float prep_bf16_to_f32(uint16_t x) {
     return __uint_as_float(static_cast<uint32_t>(x) << 16);
@@ -29,8 +25,8 @@ __device__ __forceinline__ float prep_bf16_to_f32(uint16_t x) {
 __device__ __forceinline__ uint32_t prep_pack4_i8(
     float a, float b, float c, float d, float inv, uint32_t s_p0, uint32_t s_p1)
 {
-    float2 p0 = prep_pk_mul_f32({a, b}, {inv, inv});
-    float2 p1 = prep_pk_mul_f32({c, d}, {inv, inv});
+    float2 p0 = gfx936_pk_mul_f32({a, b}, {inv, inv});
+    float2 p1 = gfx936_pk_mul_f32({c, d}, {inv, inv});
     int i0 = __float2int_rn(fminf(127.0f, fmaxf(-127.0f, p0.x)));
     int i1 = __float2int_rn(fminf(127.0f, fmaxf(-127.0f, p0.y)));
     int i2 = __float2int_rn(fminf(127.0f, fmaxf(-127.0f, p1.x)));

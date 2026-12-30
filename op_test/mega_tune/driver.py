@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Outer supervisor driver for MegaMoE offline tuning.
 
 Features:
@@ -12,9 +15,11 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -43,41 +48,63 @@ def _load_cases_file(path: Path) -> Dict[str, Any]:
     return yaml.safe_load(text)
 
 
-def _sample_gpu_util() -> Optional[List[float]]:
-    """Return per-GPU utilization (%) via rocm-smi or hy-smi, or None if unavailable."""
-    for cmd in (["/opt/dtk/bin/rocm-smi", "--showuse"], ["/opt/hyhal/bin/hy-smi"]):
-        if not Path(cmd[0]).is_file():
+def _parse_gpu_util(output: str) -> Dict[int, float]:
+    """Parse rocm-smi lines or the hy-smi table by device ID, never by row order."""
+    values = {}
+    column = None
+    for line in output.splitlines():
+        match = re.search(r"(?:HCU|GPU)\s*\[(\d+)\].*?(?:HCU|GPU) use[^:]*:\s*([\d.]+)\s*%?\s*$",
+                          line, re.IGNORECASE)
+        fields = line.split()
+        if match:
+            device, value = match.groups()
+        elif fields and fields[0] in ("HCU", "GPU") and fields[0] + "%" in fields:
+            column = fields.index(fields[0] + "%")
             continue
+        elif column is not None and len(fields) > column and fields[0].isdigit():
+            device, value = fields[0], fields[column].rstrip("%")
+        else:
+            continue
+        util = float(value)
+        if not 0 <= util <= 100 or int(device) in values:
+            raise ValueError("invalid or duplicate utilization reading")
+        values[int(device)] = util
+    return values
+
+
+def _sample_gpu_util(target_ids: List[int]) -> Dict[int, float]:
+    errors = []
+    for tool, default, flags in (("rocm-smi", "/opt/dtk/bin/rocm-smi", ["--showuse"]),
+                                 ("hy-smi", "/opt/hyhal/bin/hy-smi", [])):
+        cmd = [shutil.which(tool) or default, *flags]
         try:
             out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=10)
-            vals = [float(m) for m in re.findall(r"HCU use[^:]*:\s*(\d+(?:\.\d+)?)", out)]
-            if vals:
-                return vals
-        except Exception:
-            continue
-    return None
+            values = _parse_gpu_util(out)
+            missing = sorted(set(target_ids) - values.keys())
+            if not missing:
+                return values
+            errors.append(f"{tool}: no utilization for {missing}")
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            errors.append(f"{tool}: {exc}")
+    raise RuntimeError("Cannot verify GPU idle state. Check SMI tools or explicitly pass "
+                       "--skip-idle-check. " + ". ".join(errors))
 
 
 def _check_gpus_idle(num_ranks: int, wait_idle: bool, max_util: float = 5.0) -> None:
     vis = os.environ.get("HIP_VISIBLE_DEVICES", "").strip()
-    target_ids = [int(x) for x in vis.split(",") if x.strip()] if vis else list(range(num_ranks))
-    target_ids = target_ids[:num_ranks]
-
-    deadline = time.time() + (600.0 if wait_idle else 0.0)
+    ids = vis.split(",")[:num_ranks] if vis else [str(i) for i in range(num_ranks)]
+    if not all(i.strip().isdigit() for i in ids) or len(set(map(int, ids))) != num_ranks:
+        raise RuntimeError(f"Expected {num_ranks} distinct device IDs in HIP_VISIBLE_DEVICES={vis!r}")
+    target_ids = list(map(int, ids))
+    deadline = time.monotonic() + 600.0
     while True:
-        s1 = _sample_gpu_util()
-        if s1 is None:
-            return
+        s1 = _sample_gpu_util(target_ids)
         time.sleep(2.0)
-        s2 = _sample_gpu_util() or s1
-        busy = [
-            (gid, max(s1[gid], s2[gid]))
-            for gid in target_ids
-            if gid < len(s1) and gid < len(s2) and max(s1[gid], s2[gid]) > max_util
-        ]
+        s2 = _sample_gpu_util(target_ids)
+        busy = [(i, max(s1[i], s2[i])) for i in target_ids if max(s1[i], s2[i]) > max_util]
         if not busy:
             return
-        if not wait_idle or time.time() >= deadline:
+        if not wait_idle or time.monotonic() >= deadline:
             raise RuntimeError(
                 f"Target GPUs are not idle (util > {max_util}%): {busy}. "
                 "Wait for idle GPUs, pass --wait-gpu-idle, or pass --skip-idle-check."
@@ -120,6 +147,53 @@ def _append_hang_row(csv_path: Path, case: Dict[str, Any], cfg: Dict[str, Any], 
             w.writeheader()
         w.writerow(row)
         f.flush()
+
+
+def _read_heartbeat(path: Path, case_name: str) -> Optional[Dict[str, Any]]:
+    try:
+        hb = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if (not isinstance(hb, dict) or hb.get("case_name") != case_name
+            or not isinstance(hb.get("start_ts"), (int, float))
+            or not isinstance(hb.get("stage"), str)):
+        return None
+    if hb["stage"] not in ("prepare", "shutdown") and not (
+        isinstance(hb.get("kernel_id"), str) and hb["kernel_id"]
+        and isinstance(hb.get("tokens"), int)
+    ):
+        return None
+    return hb
+
+
+def _watch_worker(proc, hb_path: Path, case_name: str, args: argparse.Namespace):
+    # The worker's timestamp identifies progress. All deadlines use our own clock.
+    last = None
+    since = time.monotonic()
+    while proc.poll() is None:
+        hb = _read_heartbeat(hb_path, case_name)
+        now = time.monotonic()
+        if hb is not None and hb != last:
+            last, since = hb, now
+        stage = last["stage"] if last else "startup"
+        timeout = args.startup_timeout if stage in ("startup", "prepare") else args.candidate_timeout
+        if now - since >= timeout:
+            # start_new_session=True makes the child the process group leader.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=10)
+            if hb is None or stage in ("prepare", "shutdown"):
+                raise RuntimeError(f"Worker timeout after {timeout}s for {case_name} during {stage} "
+                                   "(no active candidate heartbeat)")
+            print(f"[driver] TIMEOUT_HANG after {timeout}s on case={case_name} "
+                  f"T={hb['tokens']} kernel_id={hb['kernel_id']}", flush=True)
+            return hb
+        time.sleep(1.0)
+    if proc.returncode != 0:
+        raise RuntimeError(f"worker_bench.py failed for case={case_name} with exit code {proc.returncode}")
+    return None
 
 
 def _run_case_with_watchdog(
@@ -172,35 +246,10 @@ def _run_case_with_watchdog(
 
         print(f"[driver] launching case={case['name']} attempt={attempt + 1}", flush=True)
         proc = subprocess.Popen(cmd, start_new_session=True)
-        timed_out = False
-
-        while True:
-            rc = proc.poll()
-            if rc is not None:
-                break
-            if hb_path.is_file():
-                try:
-                    hb = json.loads(hb_path.read_text(encoding="utf-8"))
-                    elapsed = time.time() - float(hb.get("start_ts", time.time()))
-                    if elapsed > args.candidate_timeout:
-                        print(
-                            f"[driver] TIMEOUT_HANG ({elapsed:.1f}s > {args.candidate_timeout}s) "
-                            f"on case={case['name']} T={hb.get('tokens')} kernel_id={hb.get('kernel_id')}",
-                            flush=True,
-                        )
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                        proc.wait()
-                        _append_hang_row(csv_path, case, cfg, hb)
-                        timed_out = True
-                        break
-                except Exception:
-                    pass
-            time.sleep(1.0)
-
-        if not timed_out:
-            if rc == 0:
-                return
-            raise RuntimeError(f"worker_bench.py failed for case={case['name']} with exit code {rc}")
+        hang = _watch_worker(proc, hb_path, case["name"], args)
+        if hang is None:
+            return
+        _append_hang_row(csv_path, case, cfg, hang)
 
     raise RuntimeError(f"case={case['name']} exceeded max_restarts={max_restarts} due to hangs")
 
@@ -215,6 +264,8 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--only-cases", default="", help="Comma-separated case names to run")
     p.add_argument("--cache-mode", default="cold", choices=["cold", "warm"])
+    p.add_argument("--startup-timeout", type=float, default=300.0,
+                   help="Seconds allowed for worker startup and preparation of each token bucket")
     p.add_argument("--candidate-timeout", type=float, default=60.0)
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--iters", type=int, default=20)
@@ -232,7 +283,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--wait-gpu-idle", action="store_true")
     p.add_argument("--skip-idle-check", action="store_true")
     p.add_argument("--base-port", type=int, default=29561)
-    return p.parse_args()
+    args = p.parse_args()
+    if not all(math.isfinite(t) and t > 0 for t in (args.startup_timeout, args.candidate_timeout)):
+        p.error("watchdog timeouts must be finite and positive")
+    return args
 
 
 def main() -> None:
