@@ -6,7 +6,7 @@
     "quant_mode": "wfp4a8",
     "transport": "ipc",
     "git_sha": "unknown",
-    "tuned_at": "2026-12-28T16:37:58Z"
+    "tuned_at": "2026-12-30T16:48:55Z"
   },
   "shape_policies": {
     "TK6_H5120_IH2304": {
