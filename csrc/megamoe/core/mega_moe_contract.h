@@ -242,10 +242,6 @@ enum ScheduleTrait : uint32_t {
     kTraitPackScatter    = 1u << 0,  // Decode: packed-row scatter ("_ps")
     kTraitFuseCompletion = 1u << 1,  // Decode: fused completion ("_fc")
     kTraitPackFused      = kTraitPackScatter | kTraitFuseCompletion,  // ("_pf")
-    kTraitFp8Return      = 1u << 2,
-    kTraitBucket512      = 1u << 3,
-    kTraitBucket1024     = 1u << 4,
-    kTraitBucket8192     = 1u << 5,
 };
 
 inline const char* to_string(ExecSchedule sched) noexcept {
@@ -301,13 +297,6 @@ struct KernelDescriptor {
     uint16_t     quant_group   = 0;  // 0 => per-token rowwise; >0 => groupwise cols
     L1TailMode   l1_tail_mode  = L1TailMode::STANDARD;
     uint32_t     traits        = kTraitNone;
-
-    constexpr uint32_t input_bucket() const noexcept {
-        if (traits & kTraitBucket512)  return 512;
-        if (traits & kTraitBucket1024) return 1024;
-        if (traits & kTraitBucket8192) return 8192;
-        return 0;
-    }
 
     constexpr uint8_t canonical_pin_warps() const noexcept {
         return (pin_warps == total_warps) ? 0u : pin_warps;
@@ -413,26 +402,153 @@ struct Wfp4a8DecodeTileSpec : BaseGemmTileSpec<kBM_, 128, kL1BN_, kL2BN_, kTW_, 
     static constexpr uint64_t kSpecHash = hash_kernel_descriptor(kDesc);
 };
 
-// BM64 is the physical workspace tile. The capacity specialization fixes
-// input order and Combine behavior and must survive ID and AOT round trips.
-template <uint32_t Bucket>
-struct Wfp4a8PrefillTileSpec : BaseGemmTileSpec<64, 64, 512, 512, 8, 2, 2> {
-    static_assert(Bucket == 512 || Bucket == 1024 || Bucket == 8192,
-                  "Unsupported WFP4A8 Prefill input bucket");
-    static constexpr uint32_t kInputBucket = Bucket;
+namespace wfp4a8 {
+// The host resolves automatic selection before dispatching a concrete tile.
+enum class CombineType : int { Int8 = 0, Fp8 = 1, Bf16 = 2 };
+
+// The same names identify the Python request, Tune suffix and table metadata.
+inline const char* combine_name(CombineType type) {
+    switch (type) {
+        case CombineType::Fp8:  return "fp8";
+        case CombineType::Int8: return "int8";
+        case CombineType::Bf16: return "bf16";
+    }
+    throw std::invalid_argument("Invalid WFP4A8 combine type");
+}
+
+inline CombineType parse_combine_type(std::string_view name) {
+    if (name == "int8") return CombineType::Int8;
+    if (name == "fp8")  return CombineType::Fp8;
+    if (name == "bf16") return CombineType::Bf16;
+    throw std::invalid_argument("Invalid WFP4A8 combine_dtype: " + std::string(name));
+}
+
+// A peer row occupies at most one BF16 slot. Byte payloads append FP32
+// restore factors after the last column and round the row to 64 bytes.
+template <CombineType C, uint32_t Hidden>
+struct CombineLayout {
+    static constexpr uint32_t kElementBytes = C == CombineType::Bf16 ? 2 : 1;
+    static constexpr uint32_t kScaleOffset = Hidden * kElementBytes;
+    static constexpr uint32_t kScales =
+        C == CombineType::Int8 ? Hidden / 256 : (C == CombineType::Fp8 ? 1 : 0);
+    static constexpr uint32_t kRowBytes = (kScaleOffset + kScales * sizeof(float) + 63u) & ~63u;
+    static_assert(Hidden % 256 == 0 && kRowBytes <= 2 * Hidden);
+};
+
+// Registry IDs describe the launch schedule. Keep the published matrix
+// and overlap IDs and hashes independent of how a GEMM processes its rows.
+enum class PrefillVariant : uint32_t { Generic = 0, Standard = 2, Overlap = 3 };
+
+inline const char* variant_name(PrefillVariant v) {
+    switch (v) {
+        case PrefillVariant::Generic:  return "generic";
+        case PrefillVariant::Standard: return "matrix";
+        case PrefillVariant::Overlap:  return "overlap";
+    }
+    throw std::invalid_argument("Invalid WFP4A8 Prefill variant");
+}
+
+inline PrefillVariant parse_variant(std::string_view name) {
+    for (auto v : {PrefillVariant::Generic, PrefillVariant::Standard, PrefillVariant::Overlap})
+        if (name == variant_name(v)) return v;
+    throw std::invalid_argument("Invalid WFP4A8 Prefill variant: " + std::string(name));
+}
+
+// Preprocess always writes K8. Generic additionally accepts manually
+// populated linear input, so it has no fixed layout in the Tune registry.
+inline constexpr const char* kPrefillInputLayout = "k8";
+constexpr const char* input_layout(PrefillVariant v) {
+    return v == PrefillVariant::Generic ? "" : kPrefillInputLayout;
+}
+
+// Prefill variant [4:3], weight cache [5], return format [7:6]. Mirror in codegen_aot_whitelist.py.
+constexpr uint32_t kVariantShift = 3;
+constexpr uint32_t kWeightCache = 1u << 5;
+constexpr uint32_t kCombineShift = 6;
+constexpr uint32_t kCombineMask = 3u << kCombineShift;
+
+constexpr uint32_t prefill_traits(PrefillVariant variant, CombineType combine, bool cache = false) {
+    if ((variant != PrefillVariant::Generic && variant != PrefillVariant::Standard &&
+         variant != PrefillVariant::Overlap) || combine < CombineType::Int8 ||
+        combine > CombineType::Bf16)
+        throw std::invalid_argument("Invalid WFP4A8 Prefill variant or return format");
+    if (cache && (variant == PrefillVariant::Generic || combine == CombineType::Bf16))
+        throw std::invalid_argument("Prefill weight cache requires a quantized specialization");
+    return (cache ? kWeightCache : 0u) | (static_cast<uint32_t>(variant) << kVariantShift) |
+           (static_cast<uint32_t>(combine) << kCombineShift);
+}
+
+constexpr PrefillVariant descriptor_variant(const KernelDescriptor& desc) {
+    return static_cast<PrefillVariant>((desc.traits >> kVariantShift) & 3u);
+}
+
+constexpr bool descriptor_uses_cache(const KernelDescriptor& desc) {
+    return (desc.traits & kWeightCache) != 0;
+}
+
+constexpr CombineType descriptor_combine(const KernelDescriptor& desc) {
+    const auto combine = static_cast<CombineType>((desc.traits & kCombineMask) >> kCombineShift);
+    if (desc.traits != prefill_traits(descriptor_variant(desc), combine, descriptor_uses_cache(desc)))
+        throw std::invalid_argument("Invalid WFP4A8 Prefill descriptor traits");
+    return combine;
+}
+
+// All default Prefill tiles share the BM64 workspace geometry. Registration
+// and runtime fallback must encode the same input order and return format.
+struct PrefillTileBase : BaseGemmTileSpec<64, 64, 512, 512, 8, 2, 2> {
     static constexpr uint32_t kL1NGroup = 1;
-    static constexpr bool kBf8Weights = true;
     static constexpr bool kFastFp4Activation = true;
-    static constexpr bool kFp8Return = true;
-    static constexpr uint32_t kTraits = kTraitFp8Return |
-        (Bucket == 512 ? kTraitBucket512 : Bucket == 1024 ? kTraitBucket1024 : kTraitBucket8192);
-    static constexpr KernelDescriptor kDesc{
-        ExecSchedule::WFP4A8_PREFILL,
-        kBM, kBK, kL1BN, kL2BN,
-        kTotalWarps, kTotalWarps, kTotalWarps,
-        kPipeStage, kPipeStage, kCTAsPerCU, 0,
-        256 * kL1NGroup, L1TailMode::STANDARD, kTraits,
-    };
+
+    static constexpr KernelDescriptor make_descriptor(PrefillVariant variant, CombineType combine, bool cache = false) {
+        return {
+            ExecSchedule::WFP4A8_PREFILL,
+            kBM, kBK, kL1BN, kL2BN,
+            kTotalWarps, kTotalWarps, kTotalWarps,
+            kPipeStage, kPipeStage, kCTAsPerCU, 0,
+            256 * kL1NGroup, L1TailMode::STANDARD,
+            prefill_traits(variant, combine, cache),
+        };
+    }
+};
+
+// Generic registration and runtime lookup share the same descriptor.
+struct PrefillW4TileBase : BaseGemmTileSpec<64, 64, 512, 512, 4, 2, 3> {
+    static constexpr auto kVariant = PrefillVariant::Generic;
+    static constexpr bool kWeightCache = false;
+    static constexpr bool kOverlapCombine = false;
+    static constexpr bool kFastFp4Activation = false;
+
+    static constexpr KernelDescriptor make_descriptor(uint32_t ngroup, CombineType combine) {
+        return {
+            ExecSchedule::WFP4A8_PREFILL,
+            kBM, kBK, kL1BN, kL2BN,
+            kTotalWarps, kTotalWarps, kTotalWarps,
+            kPipeStage, kPipeStage, kCTAsPerCU, 0,
+            static_cast<uint16_t>(256 * ngroup), L1TailMode::STANDARD,
+            prefill_traits(kVariant, combine),
+        };
+    }
+};
+}  // namespace wfp4a8
+
+template <wfp4a8::PrefillVariant Variant, wfp4a8::CombineType C = wfp4a8::CombineType::Fp8,
+          bool WeightCache = false>
+struct Wfp4a8PrefillTileSpec : wfp4a8::PrefillTileBase {
+    static constexpr auto kVariant = Variant;
+    static constexpr bool kWeightCache = WeightCache;
+    static constexpr bool kOverlapCombine = Variant == wfp4a8::PrefillVariant::Overlap;
+    static constexpr auto kCombineType = C;
+    static constexpr KernelDescriptor kDesc = make_descriptor(Variant, C, WeightCache);
+    static constexpr uint64_t kSpecHash = hash_kernel_descriptor(kDesc);
+};
+
+// The four-wave kernel reads either linear or preprocessed input. Unlike
+// the specialized eight-wave tiles it honors fast_math at runtime.
+template <uint32_t NGroup, wfp4a8::CombineType C = wfp4a8::CombineType::Bf16>
+struct Wfp4a8PrefillW4TileSpec : wfp4a8::PrefillW4TileBase {
+    static constexpr uint32_t kL1NGroup = NGroup;
+    static constexpr auto kCombineType = C;
+    static constexpr KernelDescriptor kDesc = make_descriptor(NGroup, C);
     static constexpr uint64_t kSpecHash = hash_kernel_descriptor(kDesc);
 };
 

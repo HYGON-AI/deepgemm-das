@@ -65,17 +65,6 @@ __device__ __forceinline__ int matrix_column(int column) {
 }
 }  // namespace w8
 
-// Absolute clock64 stamps taken on thread 0 of each block. Subtract on the
-// host. Do not compare the raw stamps across blocks.
-struct W4A8BlockSpan {
-    uint64_t t_enter;
-    uint64_t t_pull_go;
-    uint64_t t_l1_enter;
-    uint64_t t_l1_exit;
-    uint64_t t_l2_exit;
-    uint32_t logical_id;
-};
-
 // Per-token source metadata for combine write-back (matches SM90 layout)
 struct TokenSrcMetadata {
     uint32_t rank_idx;
@@ -92,6 +81,10 @@ static constexpr int kLCMCandidateBlockM = 384;
 
 // HCU warp size
 static constexpr int kWarpSize = 64;
+// Dispatch handles at least two complete tokens per wave. The W4 L2
+// scale table holds up to 12 groups of 256 columns plus one padding row.
+static constexpr int kPrefillMaxTopK = kWarpSize / 2;
+static constexpr int kPrefillMaxIH = 12 * 256;
 
 // MFMA tile constants (from V1 gemm_channelwise_stage)
 static constexpr int kMfmaM = 16;
@@ -122,6 +115,8 @@ static constexpr int kMaxExpertsPerLane  = (kMaxExpertsPerRank + 63) / 64;  // 4
 // 104/rank). Still saves half the static LDS vs kMaxExpertsPerLane=4.
 // Host w4a8_mega_moe_launch guards num_experts_per_rank <= 64 * this cap.
 static constexpr int kW4A8ExpertsPerLaneCap = 2;
+static constexpr int kPrefillMaxRanks = 8;  // ReturnRow reserves three bits for rank.
+static constexpr int kPrefillMaxEPR = kWarpSize * kW4A8ExpertsPerLaneCap;
 static constexpr int kMaxRanks           = 128;
 static constexpr int kMaxRanksPerLane    = (kMaxRanks + 63) / 64;            // 2
 

@@ -9,6 +9,7 @@
 // Rank barriers use a separate uncached IPC signal buffer. A persistent
 // mailbox occupies the original 24-byte grid counter reservation.
 
+#include <algorithm>
 #include <cstdint>
 #include <hip/hip_runtime.h>
 #include "params_wfp4a8.h"
@@ -42,7 +43,8 @@ struct HCUMegaMoeWorkspace {
           num_ranks(num_ranks), num_experts(num_experts),
           num_max_tokens_per_rank(num_max_tokens_per_rank) {
         num_experts_per_rank = num_experts / num_ranks;
-        num_max_recv_tokens_per_expert = num_ranks * num_max_tokens_per_rank;
+        // Keep the same peer stride in prepare, Pull and workspace sizing.
+        num_max_recv_tokens_per_expert = std::max(num_topk, num_ranks) * num_max_tokens_per_rank;
         const uint32_t num_max_pool_tokens = get_num_max_pool_tokens(
             num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
         num_max_pool_blocks = num_max_pool_tokens / kMinCandidateBlockM;
