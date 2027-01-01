@@ -924,13 +924,13 @@ def _get_megamoe_extension(target_archs: Sequence[str]):
             mega_nvcc.append(f'-D{flag}=1')
             print(f'[setup] MegaMoE diagnostic flag {flag}=1')
 
-    # Each quantized path has its own translation unit. WFP4A8 follows the
-    # W4A8 build default unless overridden, and requires a gfx938 target.
-    mega_sources = [os.path.join('csrc', 'megamoe', 'mega_moe.cu')]
-    source_archs = {}
+    # W4A8 MLS and WFP4A8 default to the W4A8 switch when targeting gfx938.
     build_w4a8 = os.environ.get('DG_MEGA_BUILD_W4A8', '1') != '0'
     build_w4a8_mls = 'gfx938' in target_archs and (
         os.environ.get('DG_MEGA_BUILD_W4A8_MLS', '1' if build_w4a8 else '0') != '0'
+    )
+    build_w4a8_gfx936 = 'gfx936' in target_archs and (
+        os.environ.get('DG_MEGA_BUILD_W4A8_GFX936', '1' if build_w4a8 else '0') != '0'
     )
     build_wfp4a8 = 'gfx938' in target_archs and (
         os.environ.get('DG_MEGA_BUILD_WFP4A8', '1' if build_w4a8 else '0') != '0'
@@ -950,7 +950,18 @@ def _get_megamoe_extension(target_archs: Sequence[str]):
             for flags in (mega_cxx, mega_nvcc):
                 flags.append(f'-D{name}={value}')
             print(f'[setup] {name}={value}')
-    for mode, enabled in (('w4a8', build_w4a8), ('w4a8_mls', build_w4a8_mls), ('wfp4a8', build_wfp4a8)):
+    mega_dir = os.path.join('csrc', 'megamoe')
+    mega_sources = [
+        os.path.join(mega_dir, 'mega_moe.cu'),
+        os.path.join(mega_dir, 'core', 'mega_moe_registry.cpp'),
+    ]
+    source_archs = {}
+    for mode, enabled in (
+        ('w4a8', build_w4a8),
+        ('w4a8_mls', build_w4a8_mls),
+        ('w4a8_gfx936', build_w4a8_gfx936),
+        ('wfp4a8', build_wfp4a8),
+    ):
         for flags in (mega_cxx, mega_nvcc):
             flags.append(f'-DDG_MEGA_MEGAMOE_{mode.upper()}={int(enabled)}')
         if enabled:
@@ -958,16 +969,41 @@ def _get_megamoe_extension(target_archs: Sequence[str]):
             mega_sources.append(source)
             if mode in ('w4a8_mls', 'wfp4a8'):
                 source_archs[source] = ['gfx938']
+            elif mode == 'w4a8_gfx936':
+                source_archs[source] = ['gfx936']
+            if mode == 'wfp4a8':
+                decode_src = os.path.join('csrc', 'megamoe', 'mega_moe_wfp4a8_decode.cu')
+                inst_src = os.path.join('csrc', 'megamoe', 'inst', 'inst_wfp4a8_decode.cu')
+                inst_prefill_src = os.path.join('csrc', 'megamoe', 'inst', 'inst_wfp4a8_prefill.cu')
+                mega_sources.extend([decode_src, inst_src, inst_prefill_src])
+                source_archs[decode_src] = ['gfx938']
+                source_archs[inst_src] = ['gfx938']
+                source_archs[inst_prefill_src] = ['gfx938']
         print(f'[setup] MegaMoE {mode.upper()} fused kernel ' + ('compiled in' if enabled else 'skipped'))
 
     root = os.path.dirname(os.path.abspath(__file__))
+    include_dirs = [
+        os.path.join(root, 'csrc', 'megamoe'),
+        os.path.join(root, 'csrc', 'megamoe', 'kernels'),
+    ]
+    build_mode = os.environ.get('DG_MEGA_BUILD_MODE', 'tune_full').strip().lower()
+    if build_mode == 'release_pruned':
+        from runpy import run_path
+        codegen = run_path(os.path.join(root, 'csrc', 'megamoe', 'codegen_aot_whitelist.py'))
+        header = os.path.join(root, 'build', 'generated_mega_aot_whitelist.h')
+        count = codegen['generate_aot_whitelist'](
+            os.path.join(root, 'deepgemm', 'mega', 'configs'), header, strict=True)
+        include_dirs.append(os.path.dirname(header))
+        for flags in (mega_cxx, mega_nvcc):
+            flags.append('-DDG_MEGA_AOT_PRUNED=1')
+        print(f'[setup] MegaMoE release_pruned whitelist entries: {count}')
+    elif build_mode != 'tune_full':
+        raise ValueError(f'DG_MEGA_BUILD_MODE must be tune_full or release_pruned, got {build_mode!r}')
+
     extension = CUDAExtension(
         name='deepgemm.mega._C',
         sources=mega_sources,
-        include_dirs=[
-            os.path.join(root, 'csrc', 'megamoe'),
-            os.path.join(root, 'csrc', 'megamoe', 'kernels'),
-        ],
+        include_dirs=include_dirs,
         extra_compile_args={'cxx': mega_cxx, 'nvcc': mega_nvcc},
     )
     extension._dg_source_archs = source_archs
@@ -1082,6 +1118,12 @@ setup(
             "configs/*/*.json",
             "configs/*/*/*.json",
             "configs/*/*/*/*.json",
+            "mega/configs/*.json",
+            "mega/configs/*/*.json",
+            "mega/configs/*/*/*.json",
+            "mega/configs/*/*/*/*.json",
+            "mega/configs/*/*/*/*/*.json",
+            "mega/configs/*/*/*/*/*/*.json",
         ]
     },
     ext_modules=get_extensions(),

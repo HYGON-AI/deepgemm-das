@@ -27,6 +27,7 @@ from .mega_moe import (
     interleave_gate_up_scales,
     tile256_gate_up,
     fp8_mega_moe,
+    wfp4a8_mega_moe,
     mega_moe_preprocess,
     decode_enabled_for_config,
     decode_phased_build_enabled,
@@ -35,6 +36,8 @@ from .mega_moe import (
     w4a8_mls_build_enabled,
     w4a8_mls_enabled_for_config,
     set_megamoe_w4a8_mls_max_tokens,
+    w4a8_gfx936_build_enabled,
+    w4a8_gfx936_enabled_for_config,
     w4a8_hang_fix_enabled_for_config,
 )
 
@@ -49,6 +52,7 @@ __all__ = [
     "interleave_gate_up_scales",
     "tile256_gate_up",
     "fp8_mega_moe",
+    "wfp4a8_mega_moe",
     "mega_moe_preprocess",
     "decode_enabled_for_config",
     "decode_phased_build_enabled",
@@ -57,5 +61,7 @@ __all__ = [
     "w4a8_mls_build_enabled",
     "w4a8_mls_enabled_for_config",
     "set_megamoe_w4a8_mls_max_tokens",
+    "w4a8_gfx936_build_enabled",
+    "w4a8_gfx936_enabled_for_config",
     "w4a8_hang_fix_enabled_for_config",
 ]

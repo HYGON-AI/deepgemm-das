@@ -37,7 +37,11 @@
 // Runtime debug level for the W4A8 tree only. A separate symbol from the W8A8
 // dg_dbug_level because both live in the same .so but in different TUs.
 #include <cstdio>
+#if defined(DG_MEGA_EXTERN_DEVICE_GLOBALS)
+extern __managed__ int dg_dbug_level_wfp4a8;
+#else
 __managed__ int dg_dbug_level_wfp4a8 = 2;
+#endif
 
 #define DG_TRACE_PRINTF(...)          do { if (dg_dbug_level_wfp4a8 >= 1) printf(__VA_ARGS__); } while(0)
 #define DG_DBUG_PRINTF(...)           do { if (dg_dbug_level_wfp4a8 >= 2) printf(__VA_ARGS__); } while(0)
@@ -53,6 +57,13 @@ __managed__ int dg_dbug_level_wfp4a8 = 2;
 #endif
 
 namespace deep_gemm::mega::wfp4a8 {
+
+namespace w8 {
+// The register pair for lane group g consumes K8 fragments g and g+4.
+__device__ __forceinline__ int matrix_column(int column) {
+    return (column & ~63) | ((column >> 1) & 24) | ((column & 8) << 2);
+}
+}  // namespace w8
 
 // Per-token source metadata for combine write-back (matches SM90 layout)
 struct TokenSrcMetadata {
@@ -70,6 +81,10 @@ static constexpr int kLCMCandidateBlockM = 384;
 
 // HCU warp size
 static constexpr int kWarpSize = 64;
+// Dispatch handles at least two complete tokens per wave. The W4 L2
+// scale table holds up to 12 groups of 256 columns plus one padding row.
+static constexpr int kPrefillMaxTopK = kWarpSize / 2;
+static constexpr int kPrefillMaxIH = 12 * 256;
 
 // MFMA tile constants (from V1 gemm_channelwise_stage)
 static constexpr int kMfmaM = 16;
@@ -100,6 +115,8 @@ static constexpr int kMaxExpertsPerLane  = (kMaxExpertsPerRank + 63) / 64;  // 4
 // 104/rank). Still saves half the static LDS vs kMaxExpertsPerLane=4.
 // Host w4a8_mega_moe_launch guards num_experts_per_rank <= 64 * this cap.
 static constexpr int kW4A8ExpertsPerLaneCap = 2;
+static constexpr int kPrefillMaxRanks = 8;  // ReturnRow reserves three bits for rank.
+static constexpr int kPrefillMaxEPR = kWarpSize * kW4A8ExpertsPerLaneCap;
 static constexpr int kMaxRanks           = 128;
 static constexpr int kMaxRanksPerLane    = (kMaxRanks + 63) / 64;            // 2
 

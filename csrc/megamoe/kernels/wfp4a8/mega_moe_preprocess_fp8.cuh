@@ -89,8 +89,8 @@ void mega_moe_preprocess_fp8_kernel(
     const int64_t x_row_offset = static_cast<int64_t>(row) * (kFixedHidden ? 5120 : hidden);
     const int64_t topk_row_offset = static_cast<int64_t>(row) * topk;
 
-    if (tid < topk) {
-        const int64_t route_offset = topk_row_offset + tid;
+    for (int64_t k = tid; k < topk; k += Threads) {
+        const int64_t route_offset = topk_row_offset + k;
         stage_topk_route<TopkIdxI64, TopkWeightsBf16>(
             topk_idx, topk_weights, out_topk_idx, out_topk_weights, route_offset);
     }
@@ -113,18 +113,18 @@ void mega_moe_preprocess_fp8_kernel(
     struct alignas(16) Bf16Vector {
         uint64_t lo, hi;
     };
-    Bf16Vector saved[2];
+    // K8 output keeps five vectors per thread for the two-wave row.
+    constexpr int Steps = kFixedHidden ? 5120 / (Threads * 8) : 2;
+    Bf16Vector saved[Steps];
     if constexpr (kFixedHidden) {
-        static_assert(Threads * 2 * 8 == 5120, "Fixed preprocess must tile the row");
+        static_assert(Threads * Steps * 8 == 5120, "Fixed preprocess must tile the row");
         #pragma unroll
-        for (int step = 0; step < 2; ++step) {
+        for (int step = 0; step < Steps; ++step) {
             const int col = (tid + step * Threads) * 8;
             saved[step] = *reinterpret_cast<const Bf16Vector*>(x_bf16 + x_row_offset + col);
         }
-        asm volatile("" : "+v"(saved[0].lo), "+v"(saved[0].hi),
-                           "+v"(saved[1].lo), "+v"(saved[1].hi) :: "memory");
         #pragma unroll
-        for (int step = 0; step < 2; ++step)
+        for (int step = 0; step < Steps; ++step)
             include_amax(saved[step].lo, saved[step].hi);
     } else {
         for (int col = tid * 8; col < hidden; col += Threads * 8) {
@@ -138,16 +138,31 @@ void mega_moe_preprocess_fp8_kernel(
         wave_maxes[tid >> 6] = wave_max;
     __syncthreads();
 
-    float block_max = tid < (Threads / 64) ? wave_maxes[tid] : 0.0f;
-    if (tid < 64)
-        block_max = wave_reduce_max_64(block_max);
-    if (tid == 0) {
-        row_scale = fmaxf(block_max, 1.0e-4f) / 448.0f;
-        out_scale[row] = row_scale;
-    }
-    __syncthreads();
+    float inv_scale;
+    if constexpr (kFixedHidden) {
+        // Both waves see both maxima after the barrier. Computing the
+        // same rounded scale per wave saves the second CTA barrier.
+        float peak = 0.f;
+        #pragma unroll
+        for (int i = 0; i < Threads / 64; ++i)
+            peak = fmaxf(peak, wave_maxes[i]);
+        float scale = fmaxf(peak, 1.0e-4f) / 448.0f;
+        // Keep the scale written to memory and the reciprocal consistent.
+        asm volatile("" : "+v"(scale));
+        if (tid == 0) out_scale[row] = scale;
+        inv_scale = 1.f / scale;
+    } else {
+        float block_max = tid < (Threads / 64) ? wave_maxes[tid] : 0.0f;
+        if (tid < 64)
+            block_max = wave_reduce_max_64(block_max);
+        if (tid == 0) {
+            row_scale = fmaxf(block_max, 1.0e-4f) / 448.0f;
+            out_scale[row] = row_scale;
+        }
+        __syncthreads();
 
-    const float inv_scale = 1.0f / row_scale;
+        inv_scale = 1.0f / row_scale;
+    }
     auto write_fp8 = [&](int col, uint64_t packed, uint64_t packed_hi) {
         const float x0 = bf16_bits_to_float(static_cast<uint16_t>(packed)) * inv_scale;
         const float x1 = bf16_bits_to_float(static_cast<uint16_t>(packed >> 16)) * inv_scale;
@@ -157,13 +172,13 @@ void mega_moe_preprocess_fp8_kernel(
         const float x5 = bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 16)) * inv_scale;
         const float x6 = bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 32)) * inv_scale;
         const float x7 = bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 48)) * inv_scale;
-        uint32_t* out_vec = reinterpret_cast<uint32_t*>(out_fp8 + x_row_offset + col);
+        uint32_t* out_vec = reinterpret_cast<uint32_t*>(out_fp8 + x_row_offset + w8::matrix_column(col));
         out_vec[0] = wfp4a8::wfp4a8_pack4_fp8(x0, x1, x2, x3);
         out_vec[1] = wfp4a8::wfp4a8_pack4_fp8(x4, x5, x6, x7);
     };
     if constexpr (kFixedHidden) {
         #pragma unroll
-        for (int step = 0; step < 2; ++step)
+        for (int step = 0; step < Steps; ++step)
             write_fp8((tid + step * Threads) * 8, saved[step].lo, saved[step].hi);
     } else {
         for (int col = tid * 8; col < hidden; col += Threads * 8) {
@@ -201,13 +216,19 @@ void mega_moe_preprocess_fp8_wave(
     }
 
     uint4 data[Steps];
+    // Keep the ten independent BF16 reads in flight together.
+    #pragma unroll
+    for (int step = 0; step < Steps; ++step) {
+        const int column = (step * 64 + lane) * 8;
+        data[step] = *reinterpret_cast<const uint4*>(input + row_base + column);
+    }
+    __builtin_amdgcn_sched_barrier(0);
+
     uint32_t maximum = 0;
     constexpr uint32_t Mask = 0x7fff7fffu;
     #pragma unroll
     for (int step = 0; step < Steps; ++step) {
-        const int column = (step * 64 + lane) * 8;
-        const auto x = *reinterpret_cast<const uint4*>(input + row_base + column);
-        data[step] = x;
+        const auto x = data[step];
         const auto lo = packed_max_bf16_bits(x.x & Mask, x.y & Mask);
         const auto hi = packed_max_bf16_bits(x.z & Mask, x.w & Mask);
         maximum = packed_max_bf16_bits(maximum, packed_max_bf16_bits(lo, hi));
@@ -247,7 +268,7 @@ void mega_moe_preprocess_fp8_wave(
     for (int step = 0; step < Steps; ++step) {
         const auto x = data[step];
         const int column = (step * 64 + lane) * 8;
-        auto* destination = reinterpret_cast<uint2*>(output + row_base + column);
+        auto* destination = reinterpret_cast<uint2*>(output + row_base + w8::matrix_column(column));
         *destination = {quantize_pack(x.x, x.y), quantize_pack(x.z, x.w)};
     }
 }
@@ -266,7 +287,7 @@ static inline void launch_mega_moe_preprocess_fp8(
     const bool topk_idx_i64,
     const bool topk_weights_bf16) {
     constexpr int kThreads = 256;
-    constexpr int kFixedThreads = 320;
+    constexpr int kFixedThreads = 128;
     const bool use_fixed = hidden == 5120 && (reinterpret_cast<uintptr_t>(x_bf16) % 16 == 0);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     const dim3 grid(std::max(1, rows));
