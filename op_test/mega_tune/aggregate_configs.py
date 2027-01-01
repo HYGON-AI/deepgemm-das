@@ -13,6 +13,7 @@ Implements:
       * E{e}_EP{ep}_TK{tk}_H{h}_IH{ih}_CU{cu}.json  (exact topology)
       * TK{tk}_H{h}_IH{ih}_CU{cu}.json              (shape-level mode across EP)
       * DEFAULT_CU{cu}.json                         (layout-wide fallback mode)
+  - WFP4A8 prefill: exact topology and capacity only, indexed by measured local T
   - Markdown summary report with per-bucket speedup vs __cpp_heuristic__
 """
 
@@ -23,12 +24,31 @@ from collections import Counter, defaultdict
 import csv
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 from typing import Any, Dict, List, Optional, Tuple
+import warnings
 
 CPP_HEURISTIC_ID = "__cpp_heuristic__"
+
+
+def _write_text_atomic(path: Path, content: str) -> None:
+    """Write text atomically via a same-directory temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(str(tmp_path), str(path))
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _git_sha(repo_root: Path) -> str:
@@ -145,6 +165,10 @@ def _select_constraint_aware_fallbacks(
 
 def _build_init_policy_rules(
     contract_scores_by_tokens: Dict[int, Dict[Tuple[str, str], float]],
+    scale_mode: Optional[str] = None,
+    include_tested_tokens: bool = False,
+    enforce_wfp4a8_invariants: bool = False,
+    decode_max_tokens: int = 512,
 ) -> List[Dict[str, Any]]:
     """Collapse per-token winning (weight_layout, buffer_layout) into ordered
     max_tokens_per_rank crossover rules for init_policy_CU{cu}.json."""
@@ -165,13 +189,41 @@ def _build_init_policy_rules(
     for idx, (tok, wl, bl) in enumerate(winners):
         if rules and rules[-1]["weight_layout"] == wl and rules[-1]["buffer_layout"] == bl:
             rules[-1]["max_tokens_per_rank"] = tok if idx < len(winners) - 1 else None
+            if include_tested_tokens:
+                rules[-1]["tested_tokens_per_rank"].append(tok)
         else:
-            rules.append({
+            rule: Dict[str, Any] = {
                 "max_tokens_per_rank": tok if idx < len(winners) - 1 else None,
                 "weight_layout": wl,
                 "buffer_layout": bl,
-            })
-    if rules:
+            }
+            if scale_mode:
+                rule["scale_mode"] = scale_mode
+            if include_tested_tokens:
+                rule["tested_tokens_per_rank"] = [tok]
+            rules.append(rule)
+    if enforce_wfp4a8_invariants and rules:
+        # 1) Runtime aligns capacity up to a multiple of 64 and caps decode_phased at decode_max_tokens.
+        for r in rules:
+            if r["buffer_layout"] == "decode_phased":
+                raw_max = r["max_tokens_per_rank"]
+                if raw_max is None:
+                    raw_max = winners[-1][0]
+                aligned_max = ((int(raw_max) + 63) // 64) * 64
+                r["max_tokens_per_rank"] = min(aligned_max, decode_max_tokens)
+        # 2) Trailing null fallback rule must always be wfp4a8_prefill.
+        if rules[-1]["buffer_layout"] != "wfp4a8_prefill":
+            fb_rule: Dict[str, Any] = {
+                "max_tokens_per_rank": None,
+                "weight_layout": rules[-1]["weight_layout"],
+                "buffer_layout": "wfp4a8_prefill",
+            }
+            if scale_mode:
+                fb_rule["scale_mode"] = scale_mode
+            rules.append(fb_rule)
+        else:
+            rules[-1]["max_tokens_per_rank"] = None
+    elif rules:
         rules[-1]["max_tokens_per_rank"] = None
     return rules
 
@@ -345,13 +397,19 @@ def _select_with_hysteresis(
         out_buckets[k_str] = entry
 
         speedup = (base_score / chosen_score) if (base_score is not None and chosen_score > 0) else None
+        bal_cv = float(chosen_row["bal_cv"]) if chosen_row.get("bal_cv") not in (None, "") else None
+        skew_cv = float(chosen_row["skew_cv"]) if chosen_row.get("skew_cv") not in (None, "") else None
         report_rows.append({
             "tokens": int(chosen_row["tokens"]),
             "epe": epe,
             "kernel_id": chosen_row["kernel_id"],
+            "bal_us": float(chosen_row["med_balanced_ms"]) * 1e3 if chosen_row.get("med_balanced_ms") else None,
+            "skew_us": float(chosen_row["med_skew_ms"]) * 1e3 if chosen_row.get("med_skew_ms") else None,
             "score_us": chosen_score * 1e3,
             "base_us": (base_score * 1e3) if base_score is not None else None,
             "speedup": speedup,
+            "bal_cv": bal_cv,
+            "skew_cv": skew_cv,
         })
 
     return out_buckets, report_rows
@@ -445,17 +503,14 @@ def aggregate_csv(
     require_baseline: bool = True,
     report_path: Optional[Path] = None,
     git_sha: Optional[str] = None,
+    skip_bad_rows: bool = False,
+    partial_run: bool = False,
+    noisy_cv_threshold: float = 0.05,
 ) -> List[Path]:
     rows_all: List[Dict[str, Any]] = []
-    rows_ok: List[Dict[str, Any]] = []
     with csv_path.open("r", encoding="utf-8", newline="") as f:
         for row in csv.DictReader(f):
             rows_all.append(row)
-            if row.get("status") == "OK" and row.get("score_ms"):
-                rows_ok.append(row)
-
-    if not rows_ok:
-        raise ValueError(f"No valid OK rows found in {csv_path}")
 
     # Inherit provenance (git_sha, extension_sha256) from sidecar .meta.json when present.
     sidecar_meta: Dict[str, Any] = {}
@@ -472,8 +527,14 @@ def aggregate_csv(
     ext_sha256 = str(sidecar_meta.get("extension_sha256") or "")
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    # A prefill SymmBuffer fixes the input order and return format across all
+    # forwards. Never mix capacities or publish contradictory metadata.
+    prefill_buckets: Dict[Tuple[Any, ...], int] = {}
+
     def _row_gkey(r: Dict[str, Any]) -> Tuple[Any, ...]:
-        return (
+        prefill = r["buffer_layout"] == "wfp4a8_prefill"
+        capacity = int(r["capacity"]) if prefill else 0
+        key = (
             r["arch"],
             int(r["num_cus"]),
             r["quant_mode"],
@@ -485,18 +546,55 @@ def aggregate_csv(
             int(r["num_topk"]),
             int(r["hidden"]),
             int(r["intermediate_hidden"]),
+            capacity,
         )
+        if prefill:
+            bucket = int(r["input_bucket"])
+            tokens = int(r["tokens"])
+            expected = round(tokens * int(r["num_ranks"]) * int(r["num_topk"]) / int(r["num_experts"]), 6)
+            if (capacity % 64 or not 0 < tokens <= capacity
+                    or float(r["expected_tokens_per_expert"]) != expected
+                    or bucket not in (512, 1024, 8192)
+                    or r["return_format"] != "fp8" or int(r["l1_ngroup"]) != 1):
+                raise ValueError(f"Invalid WFP4A8 prefill contract for {key}")
+            if prefill_buckets.setdefault(key, bucket) != bucket:
+                raise ValueError(f"Conflicting input buckets for {key}")
+        return key
 
     grouped: Dict[Tuple[Any, ...], Dict[float, List[Dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
     bucket_tokens_by_group: Dict[Tuple[Any, ...], Dict[float, int]] = defaultdict(dict)
+    # Only Prefill rechecks individual candidates. A failed recheck invalidates
+    # its previous score. Keep all successful measurements for other layouts.
+    rows_ok: List[Dict[str, Any]] = []
+    latest_prefill: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
     # Preserve every attempted bucket (even if all candidates failed) so runtime emits explicit cpp_fallback.
-    for r in rows_all:
-        if r.get("expected_tokens_per_expert"):
+    skipped_bad_rows = 0
+    for row_idx, r in enumerate(rows_all, start=2):
+        try:
+            if not r.get("expected_tokens_per_expert"):
+                raise ValueError("missing required field 'expected_tokens_per_expert'")
             gk = _row_gkey(r)
             epe_val = float(r["expected_tokens_per_expert"])
-            grouped[gk].setdefault(epe_val, [])
-            if r.get("tokens"):
-                bucket_tokens_by_group[gk].setdefault(epe_val, int(r["tokens"]))
+        except (KeyError, ValueError, TypeError) as exc:
+            if not skip_bad_rows:
+                raise
+            skipped_bad_rows += 1
+            warnings.warn(
+                f"[aggregate_configs] Skipping malformed CSV row {row_idx} in {csv_path}: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            continue
+        grouped[gk].setdefault(epe_val, [])
+        if r["buffer_layout"] == "wfp4a8_prefill":
+            latest_prefill[gk, epe_val, r["kernel_id"], r["launch_json"]] = r
+        elif r.get("status") == "OK" and r.get("score_ms"):
+            rows_ok.append(r)
+        if r.get("tokens"):
+            bucket_tokens_by_group[gk].setdefault(epe_val, int(r["tokens"]))
+    rows_ok.extend(r for r in latest_prefill.values() if r.get("status") == "OK" and r.get("score_ms"))
+    if not rows_ok:
+        raise ValueError(f"No valid OK rows found in {csv_path}")
     for r in rows_ok:
         grouped[_row_gkey(r)][float(r["expected_tokens_per_expert"])].append(r)
 
@@ -504,9 +602,11 @@ def aggregate_csv(
     shape_buckets_pool: Dict[Tuple[Any, ...], List[Dict[str, Dict[str, Any]]]] = defaultdict(list)
     default_buckets_pool: Dict[Tuple[Any, ...], List[Dict[str, Dict[str, Any]]]] = defaultdict(list)
     md_lines: List[str] = ["# MegaMoE Tune Report\n"]
+    if skipped_bad_rows:
+        md_lines.append(f"> Warning: skipped {skipped_bad_rows} malformed CSV row(s) during aggregation.\n")
 
     for gkey, epe_map in sorted(grouped.items()):
-        arch, num_cus, qmode, transport, wlayout, blayout, E, EP, TK, H, IH = gkey
+        arch, num_cus, qmode, transport, wlayout, blayout, E, EP, TK, H, IH, capacity = gkey
         buckets, rep_rows = _select_with_hysteresis(
             epe_map,
             min_gain=min_gain,
@@ -518,7 +618,8 @@ def aggregate_csv(
         out_dir = config_root / arch / qmode / transport / wlayout / blayout
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        exact_path = out_dir / f"E{E}_EP{EP}_TK{TK}_H{H}_IH{IH}_CU{num_cus}.json"
+        cap_suffix = f"_CAP{capacity}" if capacity else ""
+        exact_path = out_dir / f"E{E}_EP{EP}_TK{TK}_H{H}_IH{IH}{cap_suffix}_CU{num_cus}.json"
         meta_obj: Dict[str, Any] = {
             "arch": arch,
             "num_cus": num_cus,
@@ -538,6 +639,17 @@ def aggregate_csv(
                 "intermediate_hidden": IH,
             },
         }
+        if capacity:
+            meta_obj.update(
+                **meta_obj["shape"], capacity=capacity, input_bucket=prefill_buckets[gkey],
+                return_format="fp8", l1_ngroup=1, scale_mode="channelwise_fp32",
+                bucket_key="tokens_per_rank",
+            )
+            del meta_obj["empty_rank_policy"]
+            buckets = {
+                str(tokens): buckets[_fmt_bucket_key(epe)]
+                for epe, tokens in sorted(bucket_tokens_by_group[gkey].items())
+            }
         if ext_sha256:
             meta_obj["extension_sha256"] = ext_sha256
         payload = {
@@ -545,22 +657,28 @@ def aggregate_csv(
             "meta": meta_obj,
             "buckets": buckets,
         }
-        exact_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        _write_text_atomic(exact_path, json.dumps(payload, indent=2) + "\n")
         written_paths.append(exact_path)
 
-        shape_buckets_pool[(arch, num_cus, qmode, transport, wlayout, blayout, TK, H, IH)].append(buckets)
-        default_buckets_pool[(arch, num_cus, qmode, transport, wlayout, blayout)].append(buckets)
+        if not capacity:
+            shape_buckets_pool[(arch, num_cus, qmode, transport, wlayout, blayout, TK, H, IH)].append(buckets)
+            default_buckets_pool[(arch, num_cus, qmode, transport, wlayout, blayout)].append(buckets)
 
-        md_lines.append(f"## {qmode} `E{E}_EP{EP}_TK{TK}_H{H}_IH{IH}_CU{num_cus}` ({arch}, {transport})\n")
-        md_lines.append("| Tokens | Exp Tok/Exp | Selected `kernel_id` | Tuned (us) | C++ Heuristic (us) | Speedup |")
-        md_lines.append("| ---: | ---: | :--- | ---: | ---: | ---: |")
+        md_lines.append(f"## {qmode} `{exact_path.stem}` ({arch}, {transport})\n")
+        md_lines.append("| Tokens | Exp Tok/Exp | Selected `kernel_id` | Balanced (us) | Skew (us) | Score (us) | C++ Heuristic (us) | Speedup |")
+        md_lines.append("| ---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: |")
         for rr in rep_rows:
+            bal_s = f"{rr['bal_us']:.1f}" if rr.get("bal_us") is not None else "-"
+            skw_s = f"{rr['skew_us']:.1f}" if rr.get("skew_us") is not None else "-"
             score_s = f"{rr['score_us']:.1f}" if rr["score_us"] is not None else "-"
             base_s = f"{rr['base_us']:.1f}" if rr["base_us"] is not None else "-"
             sp_s = f"{rr['speedup']:.3f}x" if rr["speedup"] is not None else "N/A"
+            max_cv = max(rr.get("bal_cv") or 0.0, rr.get("skew_cv") or 0.0)
+            if max_cv > noisy_cv_threshold:
+                sp_s = f"{sp_s} (NOISY cv={max_cv:.2f})"
             md_lines.append(
                 f"| {rr['tokens']} | {rr['epe']:.3f} | `{rr['kernel_id']}` | "
-                f"{score_s} | {base_s} | {sp_s} |"
+                f"{bal_s} | {skw_s} | {score_s} | {base_s} | {sp_s} |"
             )
         md_lines.append("")
 
@@ -586,37 +704,50 @@ def aggregate_csv(
             },
             "buckets": _aggregate_mode_tables(tables),
         }
-        shape_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        _write_text_atomic(shape_path, json.dumps(payload, indent=2) + "\n")
         written_paths.append(shape_path)
 
-    for dkey, tables in sorted(default_buckets_pool.items()):
-        arch, num_cus, qmode, transport, wlayout, blayout = dkey
-        out_dir = config_root / arch / qmode / transport / wlayout / blayout
-        out_dir.mkdir(parents=True, exist_ok=True)
-        default_path = out_dir / f"DEFAULT_CU{num_cus}.json"
-        payload = {
-            "schema_version": 2,
-            "meta": {
-                "arch": arch,
-                "num_cus": num_cus,
-                "quant_mode": qmode,
-                "transport": transport,
-                "weight_layout": wlayout,
-                "buffer_layout": blayout,
-                "bucket_key": "expected_tokens_per_expert",
-                "empty_rank_policy": "capacity_expected",
-                "git_sha": sha,
-                "tuned_at": now_iso,
-            },
-            "buckets": _aggregate_mode_tables(tables),
-        }
-        default_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        written_paths.append(default_path)
+    if partial_run:
+        print(
+            "[aggregate_configs] partial_run=True: skipping shared DEFAULT_CU* and init_policy_CU* overwrite",
+            flush=True,
+        )
+    else:
+        for dkey, tables in sorted(default_buckets_pool.items()):
+            arch, num_cus, qmode, transport, wlayout, blayout = dkey
+            out_dir = config_root / arch / qmode / transport / wlayout / blayout
+            out_dir.mkdir(parents=True, exist_ok=True)
+            default_path = out_dir / f"DEFAULT_CU{num_cus}.json"
+            payload = {
+                "schema_version": 2,
+                "meta": {
+                    "arch": arch,
+                    "num_cus": num_cus,
+                    "quant_mode": qmode,
+                    "transport": transport,
+                    "weight_layout": wlayout,
+                    "buffer_layout": blayout,
+                    "bucket_key": "expected_tokens_per_expert",
+                    "empty_rank_policy": "capacity_expected",
+                    "git_sha": sha,
+                    "tuned_at": now_iso,
+                },
+                "buckets": _aggregate_mode_tables(tables),
+            }
+            _write_text_atomic(default_path, json.dumps(payload, indent=2) + "\n")
+            written_paths.append(default_path)
 
     # Cross-contract init_policy_CU{cu}.json generation (Tier 1) whenever multiple
-    # (weight_layout, buffer_layout) contracts were benchmarked for the same (arch, cu, qmode, transport).
+    # (weight_layout, buffer_layout) contracts were benchmarked for the same (arch, cu, qmode, transport)
+    # — including unified WFP4A8 Decode (decode_phased) vs Prefill (wfp4a8_prefill) crossover.
     policy_scores: Dict[Tuple[Any, ...], Dict[str, Dict[int, Dict[Tuple[str, str], float]]]] = defaultdict(
         lambda: defaultdict(lambda: defaultdict(dict))
+    )
+    policy_pre_flags: Dict[Tuple[Any, ...], Dict[str, Dict[int, Dict[Tuple[str, str], int]]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(dict))
+    )
+    policy_prefill_exact: Dict[Tuple[Any, ...], Dict[str, Dict[int, float]]] = defaultdict(
+        lambda: defaultdict(dict)
     )
     policy_contracts_seen: Dict[Tuple[Any, ...], set] = defaultdict(set)
     for r in rows_ok:
@@ -628,41 +759,95 @@ def aggregate_csv(
         c_pair = (r["weight_layout"], r["buffer_layout"])
         policy_contracts_seen[pkey].add(c_pair)
         score = float(r["score_ms"])
+        raw_inc = r.get("includes_preprocess")
+        inc_flag = int(raw_inc) if raw_inc not in (None, "") else None
+        if r["buffer_layout"] == "wfp4a8_prefill" and r.get("capacity"):
+            cap_val = int(r["capacity"])
+            aligned_tok = ((tok + 63) // 64) * 64
+            if cap_val == aligned_tok:
+                prev_ex = policy_prefill_exact[pkey][skey_str].get(tok)
+                if prev_ex is None or score < prev_ex:
+                    policy_prefill_exact[pkey][skey_str][tok] = score
         prev = policy_scores[pkey][skey_str][tok].get(c_pair)
         if prev is None or score < prev:
             policy_scores[pkey][skey_str][tok][c_pair] = score
+            if inc_flag is not None:
+                policy_pre_flags[pkey][skey_str][tok][c_pair] = inc_flag
 
-    for pkey, contracts_set in sorted(policy_contracts_seen.items()):
-        if len(contracts_set) < 2:
-            continue
-        arch, num_cus, qmode, transport = pkey
-        policy_dir = config_root / arch / qmode / transport
-        policy_dir.mkdir(parents=True, exist_ok=True)
-        policy_path = policy_dir / f"init_policy_CU{num_cus}.json"
-        shape_policies: Dict[str, Any] = {}
-        for skey_str, tok_map in sorted(policy_scores[pkey].items()):
-            rules = _build_init_policy_rules(tok_map)
-            if rules:
-                shape_policies[skey_str] = {"rules": rules}
-        if shape_policies:
-            pol_payload = {
-                "schema_version": 2,
-                "meta": {
-                    "arch": arch,
-                    "num_cus": num_cus,
-                    "quant_mode": qmode,
-                    "transport": transport,
-                    "git_sha": sha,
-                    "tuned_at": now_iso,
-                },
-                "shape_policies": shape_policies,
-            }
-            policy_path.write_text(json.dumps(pol_payload, indent=2) + "\n", encoding="utf-8")
-            written_paths.append(policy_path)
+    # Prefer exact-capacity prefill measurements over oversized long-lived buffers on overlap tokens.
+    for pkey, shapes_map in policy_prefill_exact.items():
+        for skey_str, tok_exact in shapes_map.items():
+            for tok, exact_score in tok_exact.items():
+                for c_pair in list(policy_scores[pkey][skey_str][tok].keys()):
+                    if c_pair[1] == "wfp4a8_prefill":
+                        policy_scores[pkey][skey_str][tok][c_pair] = exact_score
+
+    # Drop overlap tokens whose competing contracts have explicitly mismatched timing envelopes
+    # (one includes preprocess and the other excludes it) so crossover comparisons stay apples-to-apples.
+    for pkey, shapes_map in list(policy_scores.items()):
+        for skey_str, tok_map in list(shapes_map.items()):
+            for tok in list(tok_map.keys()):
+                if len(tok_map[tok]) < 2:
+                    continue
+                flags = policy_pre_flags[pkey][skey_str].get(tok, {})
+                if len(flags) >= 2 and len(set(flags.values())) > 1:
+                    warnings.warn(
+                        f"[aggregate_configs] Skipping crossover comparison for {skey_str} T={tok}: "
+                        f"mismatched includes_preprocess envelopes across contracts ({flags})",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    del tok_map[tok]
+
+    if not partial_run:
+        for pkey, contracts_set in sorted(policy_contracts_seen.items()):
+            if len(contracts_set) < 2:
+                continue
+            arch, num_cus, qmode, transport = pkey
+            policy_dir = config_root / arch / qmode / transport
+            policy_dir.mkdir(parents=True, exist_ok=True)
+            policy_path = policy_dir / f"init_policy_CU{num_cus}.json"
+            shape_policies: Dict[str, Any] = {}
+            scale_mode = "channelwise_fp32" if qmode == "wfp4a8" else None
+            for skey_str, tok_map in sorted(policy_scores[pkey].items()):
+                rules = _build_init_policy_rules(
+                    tok_map,
+                    scale_mode=scale_mode,
+                    include_tested_tokens=(qmode == "wfp4a8"),
+                    enforce_wfp4a8_invariants=(qmode == "wfp4a8"),
+                )
+                if rules:
+                    shape_policies[skey_str] = {"rules": rules}
+                    if qmode == "wfp4a8":
+                        md_lines.append(f"## WFP4A8 Phase Crossover `{skey_str}` (`{arch}`, CU{num_cus})\n")
+                        md_lines.append("| Tokens | Decode (us) | Prefill (us) | Winner |")
+                        md_lines.append("| ---: | ---: | ---: | :--- |")
+                        for tok in sorted(tok_map.keys()):
+                            dec_s = next((v for (_, b), v in tok_map[tok].items() if b == "decode_phased"), None)
+                            pre_s = next((v for (_, b), v in tok_map[tok].items() if b == "wfp4a8_prefill"), None)
+                            win_bl = min(tok_map[tok].items(), key=lambda kv: (kv[1], kv[0]))[0][1]
+                            d_str = f"{dec_s * 1e3:.2f}" if dec_s is not None else "-"
+                            p_str = f"{pre_s * 1e3:.2f}" if pre_s is not None else "-"
+                            md_lines.append(f"| {tok} | {d_str} | {p_str} | `{win_bl}` |")
+                        md_lines.append("")
+            if shape_policies:
+                pol_payload = {
+                    "schema_version": 2,
+                    "meta": {
+                        "arch": arch,
+                        "num_cus": num_cus,
+                        "quant_mode": qmode,
+                        "transport": transport,
+                        "git_sha": sha,
+                        "tuned_at": now_iso,
+                    },
+                    "shape_policies": shape_policies,
+                }
+                _write_text_atomic(policy_path, json.dumps(pol_payload, indent=2) + "\n")
+                written_paths.append(policy_path)
 
     if report_path is not None:
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+        _write_text_atomic(report_path, "\n".join(md_lines) + "\n")
 
     return written_paths
 
@@ -678,6 +863,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--skew-guard-ratio", type=float, default=1.03)
     p.add_argument("--max-regression", type=float, default=0.005)
     p.add_argument("--allow-missing-baseline", action="store_true")
+    p.add_argument(
+        "--skip-bad-rows",
+        action="store_true",
+        help="Warn and skip malformed CSV rows instead of aborting aggregation",
+    )
+    p.add_argument(
+        "--partial-run",
+        action="store_true",
+        help="Skip overwriting shared DEFAULT_CU* and init_policy_CU* tables",
+    )
     p.add_argument("--report-md", default="")
     return p.parse_args()
 
@@ -692,6 +887,8 @@ def main() -> None:
         max_regression=args.max_regression,
         require_baseline=not args.allow_missing_baseline,
         report_path=Path(args.report_md) if args.report_md else None,
+        skip_bad_rows=args.skip_bad_rows,
+        partial_run=args.partial_run,
     )
     print(f"[aggregate_configs] wrote {len(paths)} config files:")
     for p in paths:

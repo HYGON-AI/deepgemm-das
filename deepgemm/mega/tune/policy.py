@@ -22,7 +22,9 @@ from .dispatcher import InitContract
 
 WFP4A8_DECODE_WEIGHT_LAYOUT = "hipc_n32_tile256_bf8"
 WFP4A8_DECODE_SCALE_MODE = "channelwise_fp32"
-WFP4A8_DECODE_MAX_TOKENS = 256
+WFP4A8_DECODE_MAX_TOKENS = 512
+WFP4A8_FUSED_PREPROCESS_MAX_TOKENS = 64
+WFP4A8_PREFILL_BUFFER_LAYOUT = "wfp4a8_prefill"
 
 
 def _default_contract(
@@ -32,9 +34,12 @@ def _default_contract(
 ) -> InitContract:
     if quant_mode == "wfp4a8":
         if num_max_tokens_per_rank > WFP4A8_DECODE_MAX_TOKENS:
-            raise ValueError(
-                f"No WFP4A8 init policy for capacity={num_max_tokens_per_rank}; "
-                f"decode covers up to {WFP4A8_DECODE_MAX_TOKENS} tokens per rank"
+            return InitContract(
+                quant_mode="wfp4a8",
+                weight_layout=WFP4A8_DECODE_WEIGHT_LAYOUT,
+                buffer_layout=WFP4A8_PREFILL_BUFFER_LAYOUT,
+                transport=transport,
+                scale_mode=WFP4A8_DECODE_SCALE_MODE,
             )
         return InitContract(
             quant_mode="wfp4a8",
@@ -46,6 +51,37 @@ def _default_contract(
     raise ValueError(f"Unsupported quant_mode for InitContract: {quant_mode!r}")
 
 
+def _env_override_contract(
+    quant_mode: str,
+    transport: str,
+    num_max_tokens_per_rank: int,
+    decode: Optional[bool] = None,
+) -> Optional[InitContract]:
+    # Explicit phase overrides bypass policy tables:
+    #   decode=False -> pin BM64 Prefill even at small capacities
+    #   decode=True  -> pin Push Decode (capped by C++ buffer limit WFP4A8_DECODE_MAX_TOKENS)
+    #   decode=None  -> auto-select from init_policy_CU<cu>.json / init_policy.json
+    if quant_mode == "wfp4a8":
+        if decode is False:
+            return InitContract(
+                quant_mode=quant_mode, transport=transport,
+                weight_layout=WFP4A8_DECODE_WEIGHT_LAYOUT,
+                buffer_layout=WFP4A8_PREFILL_BUFFER_LAYOUT,
+                scale_mode=WFP4A8_DECODE_SCALE_MODE,
+            )
+        if decode is True:
+            if num_max_tokens_per_rank > WFP4A8_DECODE_MAX_TOKENS:
+                raise ValueError(
+                    f"WFP4A8 decode explicitly requested for capacity={num_max_tokens_per_rank}, "
+                    f"exceeding hardware decode limit {WFP4A8_DECODE_MAX_TOKENS}"
+                )
+            return InitContract(
+                quant_mode=quant_mode, transport=transport,
+                weight_layout=WFP4A8_DECODE_WEIGHT_LAYOUT,
+                buffer_layout="decode_phased",
+                scale_mode=WFP4A8_DECODE_SCALE_MODE,
+            )
+    return None
 def _lookup_policy_file(
     config_root: Path,
     arch: str,
@@ -86,7 +122,13 @@ def _lookup_policy_file(
                 if not isinstance(rule, dict):
                     continue
                 max_t = rule.get("max_tokens_per_rank")
-                if max_t is None or (num_max_tokens_per_rank > 0 and num_max_tokens_per_rank <= int(max_t)):
+                # capacity <= 0 means unspecified/minimum: match the first finite rule
+                # (consistent with _default_contract returning decode_phased).
+                if (
+                    max_t is None
+                    or num_max_tokens_per_rank <= 0
+                    or num_max_tokens_per_rank <= int(max_t)
+                ):
                     wl = str(rule.get("weight_layout", "")).strip()
                     bl = str(rule.get("buffer_layout", "")).strip()
                     if wl and bl:
@@ -114,10 +156,21 @@ def resolve_init_contract(
     config_root: Optional[Path] = None,
     decode: Optional[bool] = None,
 ) -> InitContract:
-    """Resolve the WFP4A8 layout. The decode argument is reserved for compatibility."""
+    """Resolve explicit phase > CU-specific policy > defaults.
+
+    For WFP4A8:
+      - ``decode=False`` pins the BM64 Prefill contract (``wfp4a8_prefill``).
+      - ``decode=True`` pins Push Decode (``decode_phased``, capped at
+        ``WFP4A8_DECODE_MAX_TOKENS``).
+      - ``decode=None`` consults ``init_policy_CU<cu>.json`` / ``init_policy.json``
+        to auto-select Decode vs Prefill by tuned capacity crossover.
+    CU filenames are formed dynamically from ``num_cus``.
+    """
     if quant_mode != "wfp4a8":
         raise ValueError(f"Unsupported quant_mode for InitContract: {quant_mode!r}")
-
+    env_contract = _env_override_contract(quant_mode, transport, num_max_tokens_per_rank, decode)
+    if env_contract is not None:
+        return env_contract
     cfg_root = (
         Path(config_root)
         if config_root is not None
@@ -129,7 +182,7 @@ def resolve_init_contract(
     )
     if pol is not None:
         wl, bl, scale_mode = pol
-        if scale_mode is None and wl == WFP4A8_DECODE_WEIGHT_LAYOUT:
+        if scale_mode is None and quant_mode == "wfp4a8" and wl == WFP4A8_DECODE_WEIGHT_LAYOUT:
             scale_mode = WFP4A8_DECODE_SCALE_MODE
         return InitContract(
             quant_mode=quant_mode,

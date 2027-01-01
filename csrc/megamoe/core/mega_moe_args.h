@@ -34,6 +34,10 @@ struct MegaMoeTensorArgs {
     int32_t       num_ranks               = 0;
     int32_t       num_tokens              = 0;
     int32_t       num_max_tokens_per_rank = 0;
+    int32_t       input_bucket            = 0;        // Layout used by WFP4A8 preprocess
+    int32_t       num_topk                = 0;
+    int32_t       hidden                  = 0;
+    int32_t       intermediate_hidden     = 0;
     int64_t       tokens_all_ranks        = -1;       // -1 = unknown global sum
 
     float         activation_clamp        = 0.0f;
@@ -41,6 +45,14 @@ struct MegaMoeTensorArgs {
 
     uint64_t*     prof_ptr                = nullptr;  // Unified / Decode phase profiling ptr
     void*         aux_diag_ptr            = nullptr;  // W4A8 BlockTimer / extra diagnostics
+
+    // Optional fused Preprocess + Push inputs (WFP4A8 decode: when x_bf16 != nullptr,
+    // quantize BF16 -> FP8 in registers and push directly without separate preprocess).
+    const uint16_t* x_bf16                = nullptr;
+    const void*     topk_idx              = nullptr;
+    const void*     topk_weights          = nullptr;
+    bool            topk_idx_i64          = true;
+    bool            topk_weights_bf16     = false;
 };
 
 // Route-specific runtime knobs (inline std::variant, zero heap allocation).
@@ -55,9 +67,18 @@ struct W4a8ExtraLaunch {
 struct Wfp4a8DecodeExtraLaunch {
     int32_t overlap_threshold  = 0;   // 0 = default (512 total_source_tokens)
     int32_t pull_blocks        = 0;   // 0 = default (48 pull CTAs)
+    int32_t split_k_threshold  = 0;   // 0 = auto post-Push L1 Split-K=2 gate, <0 = disabled, >0 = explicit total_l1 max
+    int32_t fused_preprocess   = -1;  // -1 = caller default, 0 = force sep, 1 = force fused (when x_bf16 != nullptr)
+    int32_t enable_ragg        = -1;  // -1 = auto (T>=32 on ragg-capable tiles), 0 = off, 1 = force on (T>=16)
 };
 
-using ExtraLaunchConfig = std::variant<NoExtraLaunch, W4a8ExtraLaunch, Wfp4a8DecodeExtraLaunch>;
+struct Wfp4a8PrefillExtraLaunch {
+    int32_t prepull_experts = -1;  // -1/-1 uses the heuristic, 0/0 disables overlap
+    int32_t pull_ctas       = -1;
+};
+
+using ExtraLaunchConfig = std::variant<NoExtraLaunch, W4a8ExtraLaunch,
+                                       Wfp4a8DecodeExtraLaunch, Wfp4a8PrefillExtraLaunch>;
 
 // Stage 2 tunable runtime schedule parameters (0 = use route's built-in default heuristic).
 struct LaunchConfig {
@@ -75,6 +96,8 @@ struct HwKernelAttrs {
     int    max_occ_per_cu = 0;
     int    resolved_grid  = 0;  // Actual grid_size used when LaunchConfig is default
     int    resolved_ndisp = 0;  // Actual num_dispatch_ctas used when LaunchConfig is default
+    int    resolved_prepull_experts = -1;
+    int    resolved_pull_ctas       = -1;
 };
 
 // Ordered coordinate-descent axis for Stage 2 runtime tuning.

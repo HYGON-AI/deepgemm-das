@@ -82,7 +82,14 @@ std::string format_kernel_id(const KernelDescriptor& d) {
     } else if (d.l1_tail_mode == L1TailMode::MIX_WIDE4) {
         oss << "_mix4";
     }
-    if ((d.traits & kTraitPackFused) == kTraitPackFused) {
+    if (d.schedule == ExecSchedule::WFP4A8_PREFILL) {
+        const uint32_t bucket = d.input_bucket();
+        if (!bucket || d.traits != (kTraitFp8Return |
+                (bucket == 512 ? kTraitBucket512 : bucket == 1024 ? kTraitBucket1024 : kTraitBucket8192))) {
+            throw std::invalid_argument("Invalid WFP4A8 Prefill descriptor traits");
+        }
+        oss << "_b" << bucket << "_fp8";
+    } else if ((d.traits & kTraitPackFused) == kTraitPackFused) {
         oss << "_pf";
     } else if (d.traits & kTraitPackScatter) {
         oss << "_ps";
@@ -184,8 +191,23 @@ KernelDescriptor parse_kernel_id(std::string_view kernel_id) {
         d.ctas_per_cu = parse_unsigned_strict<uint8_t>(t.substr(1), kernel_id);
     }
 
+    // Prefill has a mandatory final bucket/return pair. Other schedules
+    // retain their original ID and descriptor hash.
+    size_t end = tokens.size();
+    if (d.schedule == ExecSchedule::WFP4A8_PREFILL) {
+        if (end < 7 || tokens.back() != "fp8") {
+            throw std::invalid_argument("Expected '_b<bucket>_fp8' in kernel_id: " + std::string(kernel_id));
+        }
+        end -= 2;
+        const auto bucket = tokens[end];
+        if (bucket == "b512")       d.traits = kTraitBucket512;
+        else if (bucket == "b1024") d.traits = kTraitBucket1024;
+        else if (bucket == "b8192") d.traits = kTraitBucket8192;
+        else throw std::invalid_argument("Invalid WFP4A8 Prefill bucket: " + std::string(bucket));
+        d.traits |= kTraitFp8Return;
+    }
     // Optional tail tokens
-    for (size_t i = 5; i < tokens.size(); ++i) {
+    for (size_t i = 5; i < end; ++i) {
         const auto t = tokens[i];
         if (t.size() > 3 && t.substr(0, 3) == "pin") {
             const uint8_t p = parse_unsigned_strict<uint8_t>(t.substr(3), kernel_id);
@@ -207,6 +229,9 @@ KernelDescriptor parse_kernel_id(std::string_view kernel_id) {
                                         "' in kernel_id: " + std::string(kernel_id));
         }
     }
+    if (d.schedule == ExecSchedule::WFP4A8_PREFILL && format_kernel_id(d) != kernel_id) {
+        throw std::invalid_argument("Non-canonical WFP4A8 Prefill kernel_id: " + std::string(kernel_id));
+    }
     return d;
 }
 
@@ -223,6 +248,7 @@ size_t KernelRegistry::NumericEntryKeyHash::operator()(const NumericEntryKey& k)
 
 #if DG_MEGA_MEGAMOE_WFP4A8
 void register_wfp4a8_decode_kernels(KernelRegistry& registry);
+void register_wfp4a8_prefill_kernels(KernelRegistry& registry);
 #endif
 
 KernelRegistry& KernelRegistry::instance() {
@@ -230,6 +256,7 @@ KernelRegistry& KernelRegistry::instance() {
     static KernelRegistry registry = [] {
         KernelRegistry kernels;
         register_wfp4a8_decode_kernels(kernels);
+        register_wfp4a8_prefill_kernels(kernels);
         return kernels;
     }();
 #else
@@ -272,7 +299,8 @@ std::vector<std::pair<KernelHandle, const KernelKeyMeta*>> KernelRegistry::query
     uint32_t topk, uint32_t hidden, uint32_t ih,
     uint32_t epr, uint32_t nr, int num_cus) const {
     std::vector<std::pair<KernelHandle, const KernelKeyMeta*>> exact_matches;
-    std::vector<std::pair<KernelHandle, const KernelKeyMeta*>> generic_matches;
+    std::vector<std::pair<KernelHandle, const KernelKeyMeta*>> generic_topo_matches;
+    std::vector<std::pair<KernelHandle, const KernelKeyMeta*>> generic_shape_matches;
 
     for (size_t i = 0; i < kernels_.size(); ++i) {
         const auto& m = kernels_[i];
@@ -280,20 +308,33 @@ std::vector<std::pair<KernelHandle, const KernelKeyMeta*>> KernelRegistry::query
             m.weight_dtype != weight ||
             m.weight_layout != wlayout ||
             m.buffer_layout != blayout ||
-            m.topk != topk ||
-            m.hidden != hidden ||
-            m.ih != ih ||
             !cu_mask_matches(m.supported_cu_mask, num_cus)) {
             continue;
         }
         const KernelHandle handle = static_cast<KernelHandle>(i);
-        if (epr > 0 && nr > 0 && m.epr == epr && m.nr == nr) {
-            exact_matches.emplace_back(handle, &m);
-        } else if (m.epr == 0 && m.nr == 0) {
-            generic_matches.emplace_back(handle, &m);
+        const bool exact_shape = (m.topk == topk && m.hidden == hidden && m.ih == ih);
+        const bool wildcard_shape = (m.topk == 0 && m.hidden == 0 && m.ih == 0);
+        if (exact_shape) {
+            if (epr > 0 && nr > 0 && m.epr == epr && m.nr == nr) {
+                exact_matches.emplace_back(handle, &m);
+            } else if (m.epr == 0 && m.nr == 0) {
+                generic_topo_matches.emplace_back(handle, &m);
+            }
+        } else if (wildcard_shape && m.epr == 0 && m.nr == 0) {
+            const bool l1_ok = (m.desc.l1_bn == 0 || ih == 0 || ((2u * ih) % m.desc.l1_bn == 0u));
+            const bool l2_ok = (m.desc.l2_bn == 0 || hidden == 0 || (hidden % m.desc.l2_bn == 0u));
+            if (l1_ok && l2_ok) {
+                generic_shape_matches.emplace_back(handle, &m);
+            }
         }
     }
-    return !exact_matches.empty() ? exact_matches : generic_matches;
+    if (!exact_matches.empty()) {
+        return exact_matches;
+    }
+    if (!generic_topo_matches.empty()) {
+        return generic_topo_matches;
+    }
+    return generic_shape_matches;
 }
 
 KernelHandle KernelRegistry::resolve_by_hash(
@@ -306,8 +347,15 @@ KernelHandle KernelRegistry::resolve_by_hash(
         return it->second;
     }
     if (epr != 0 || nr != 0) {
-        NumericEntryKey generic_key{spec_hash, blayout, topk, hidden, ih, 0, 0};
-        it = index_.find(generic_key);
+        NumericEntryKey generic_topo_key{spec_hash, blayout, topk, hidden, ih, 0, 0};
+        it = index_.find(generic_topo_key);
+        if (it != index_.end()) {
+            return it->second;
+        }
+    }
+    if (topk != 0 || hidden != 0 || ih != 0) {
+        NumericEntryKey generic_shape_key{spec_hash, blayout, 0, 0, 0, 0, 0};
+        it = index_.find(generic_shape_key);
         if (it != index_.end()) {
             return it->second;
         }
@@ -340,6 +388,12 @@ void KernelRegistry::launch(KernelHandle handle,
     TORCH_CHECK(cu_mask_matches(meta->supported_cu_mask, num_cus),
                 "KernelRegistry: kernel ", meta->kernel_id,
                 " does not support num_cus=", num_cus);
+    // A Prefill handle and its launch parameters require a preprocessed buffer.
+    if (meta->buffer_layout == BufferLayout::WFP4A8_PREFILL ||
+        std::holds_alternative<Wfp4a8PrefillExtraLaunch>(rt.extra)) {
+        TORCH_CHECK(args.input_bucket != 0 && args.input_bucket == meta->desc.input_bucket(),
+                    "WFP4A8 Prefill kernel and input layout must match");
+    }
     if (meta->supports_runtime != nullptr) {
         TORCH_CHECK(meta->supports_runtime(args, rt, num_cus),
                     "KernelRegistry: kernel ", meta->kernel_id,
@@ -352,7 +406,8 @@ void KernelRegistry::launch(KernelHandle handle,
 namespace {
 
 LaunchConfig build_launch_config_from_dict(const std::string& quant_mode,
-                                           const pybind11::dict& rt_dict) {
+                                           const pybind11::dict& rt_dict,
+                                           const std::string& buffer_layout) {
     LaunchConfig cfg{};
     if (rt_dict.contains("ctas_per_cu")) {
         cfg.ctas_per_cu = pybind11::cast<int32_t>(rt_dict["ctas_per_cu"]);
@@ -363,7 +418,25 @@ LaunchConfig build_launch_config_from_dict(const std::string& quant_mode,
     if (rt_dict.contains("num_dispatch_ctas")) {
         cfg.num_dispatch_ctas = pybind11::cast<int32_t>(rt_dict["num_dispatch_ctas"]);
     }
-    if (quant_mode == "w4a8") {
+    if (quant_mode == "wfp4a8" && buffer_layout == "wfp4a8_prefill") {
+        for (const auto& item : rt_dict) {
+            const auto key = pybind11::cast<std::string>(item.first);
+            TORCH_CHECK(key == "ctas_per_cu" || key == "grid_size" || key == "num_dispatch_ctas" ||
+                        key == "prepull_experts" || key == "pull_ctas",
+                        "Unsupported WFP4A8 Prefill launch parameter: ", key);
+        }
+        Wfp4a8PrefillExtraLaunch extra{};
+        if (rt_dict.contains("prepull_experts")) {
+            extra.prepull_experts = pybind11::cast<int32_t>(rt_dict["prepull_experts"]);
+        }
+        if (rt_dict.contains("pull_ctas")) {
+            extra.pull_ctas = pybind11::cast<int32_t>(rt_dict["pull_ctas"]);
+        }
+        const int e = extra.prepull_experts, p = extra.pull_ctas;
+        TORCH_CHECK((e == -1 && p == -1) || (e == 0 && p == 0) || (e > 0 && p > 0),
+                    "WFP4A8 Prefill prepull_experts and pull_ctas must both be -1, 0, or positive");
+        cfg.extra = extra;
+    } else if (quant_mode == "w4a8") {
         W4a8ExtraLaunch extra{};
         if (rt_dict.contains("prepull_experts")) {
             extra.prepull_experts = pybind11::cast<int32_t>(rt_dict["prepull_experts"]);
@@ -383,6 +456,15 @@ LaunchConfig build_launch_config_from_dict(const std::string& quant_mode,
         }
         if (rt_dict.contains("pull_blocks")) {
             extra.pull_blocks = pybind11::cast<int32_t>(rt_dict["pull_blocks"]);
+        }
+        if (rt_dict.contains("split_k_threshold")) {
+            extra.split_k_threshold = pybind11::cast<int32_t>(rt_dict["split_k_threshold"]);
+        }
+        if (rt_dict.contains("fused_preprocess")) {
+            extra.fused_preprocess = pybind11::cast<int32_t>(rt_dict["fused_preprocess"]);
+        }
+        if (rt_dict.contains("enable_ragg")) {
+            extra.enable_ragg = pybind11::cast<int32_t>(rt_dict["enable_ragg"]);
         }
         cfg.extra = extra;
     } else {
@@ -412,12 +494,26 @@ pybind11::dict launch_config_to_dict(const LaunchConfig& cfg) {
         if (w4a8->use_cached_control >= 0) {
             d["use_cached_control"] = static_cast<int32_t>(w4a8->use_cached_control);
         }
+    } else if (const auto* prefill = std::get_if<Wfp4a8PrefillExtraLaunch>(&cfg.extra)) {
+        if (prefill->prepull_experts >= 0) {
+            d["prepull_experts"] = prefill->prepull_experts;
+            d["pull_ctas"] = prefill->pull_ctas;
+        }
     } else if (const auto* wfp = std::get_if<Wfp4a8DecodeExtraLaunch>(&cfg.extra)) {
         if (wfp->overlap_threshold > 0) {
             d["overlap_threshold"] = wfp->overlap_threshold;
         }
         if (wfp->pull_blocks > 0) {
             d["pull_blocks"] = wfp->pull_blocks;
+        }
+        if (wfp->split_k_threshold != 0) {
+            d["split_k_threshold"] = wfp->split_k_threshold;
+        }
+        if (wfp->fused_preprocess >= 0) {
+            d["fused_preprocess"] = wfp->fused_preprocess;
+        }
+        if (wfp->enable_ragg >= 0) {
+            d["enable_ragg"] = wfp->enable_ragg;
         }
     }
     return d;
@@ -440,6 +536,10 @@ pybind11::dict descriptor_to_dict(const KernelDescriptor& d) {
     s["quant_group"]   = d.quant_group;
     s["l1_tail_mode"]  = to_string(d.l1_tail_mode);
     s["traits"]        = d.traits;
+    if (d.schedule == ExecSchedule::WFP4A8_PREFILL) {
+        s["input_bucket"]  = d.input_bucket();
+        s["fp8_return"]    = (d.traits & kTraitFp8Return) != 0;
+    }
     return s;
 }
 
@@ -488,6 +588,10 @@ pybind11::dict list_mega_moe_kernels_py(
         entry["total_warps"]       = meta->desc.total_warps;
         entry["ctas_per_cu"]       = meta->desc.ctas_per_cu;
         entry["quant_group"]       = meta->desc.quant_group;
+        if (meta->desc.schedule == ExecSchedule::WFP4A8_PREFILL) {
+            entry["input_bucket"]      = meta->desc.input_bucket();
+            entry["fp8_return"]        = (meta->desc.traits & kTraitFp8Return) != 0;
+        }
         entry["supported_ndisp"]   = meta->supported_ndisp;
         result[pybind11::str(meta->kernel_id)] = std::move(entry);
     }
@@ -511,30 +615,42 @@ pybind11::dict query_mega_moe_kernel_hw_attrs_py(
     int num_cus,
     int num_tokens,
     int epr,
-    const LaunchConfig& rt) {
+    const LaunchConfig& rt,
+    int capacity) {
     const KernelKeyMeta* meta = KernelRegistry::instance().get_meta(handle);
     TORCH_CHECK(meta != nullptr, "Invalid MegaMoE kernel handle: ", handle);
     pybind11::dict out;
-    if (meta->query_hw_attrs != nullptr) {
+    if (meta->query_hw_attrs_with_capacity || meta->query_hw_attrs) {
         HwKernelAttrs attr{};
-        meta->query_hw_attrs(num_cus, num_tokens, epr, rt, &attr);
+        if (meta->query_hw_attrs_with_capacity) {
+            meta->query_hw_attrs_with_capacity(num_cus, num_tokens, epr, rt, &attr, capacity);
+        } else {
+            meta->query_hw_attrs(num_cus, num_tokens, epr, rt, &attr);
+        }
         out["num_regs"]       = attr.num_regs;
         out["spill_bytes"]    = attr.spill_bytes;
         out["smem_bytes"]     = attr.smem_bytes;
         out["max_occ_per_cu"] = attr.max_occ_per_cu;
         out["resolved_grid"]  = attr.resolved_grid;
         out["resolved_ndisp"] = attr.resolved_ndisp;
+        if (meta->buffer_layout == BufferLayout::WFP4A8_PREFILL) {
+            out["resolved_prepull_experts"] = attr.resolved_prepull_experts;
+            out["resolved_pull_ctas"] = attr.resolved_pull_ctas;
+        }
     }
     return out;
 }
 
 pybind11::list suggest_mega_moe_launch_axes_py(
-    KernelHandle handle, int num_cus, int num_tokens, int epr) {
+    KernelHandle handle, int num_cus, int num_tokens, int epr, int capacity) {
     const KernelKeyMeta* meta = KernelRegistry::instance().get_meta(handle);
     TORCH_CHECK(meta != nullptr, "Invalid MegaMoE kernel handle: ", handle);
     pybind11::list out;
-    if (meta->suggest_launch_axes != nullptr) {
-        for (const auto& axis : meta->suggest_launch_axes(num_cus, num_tokens, epr)) {
+    if (meta->suggest_launch_axes_with_capacity || meta->suggest_launch_axes) {
+        const auto axes = meta->suggest_launch_axes_with_capacity
+            ? meta->suggest_launch_axes_with_capacity(num_cus, num_tokens, epr, capacity)
+            : meta->suggest_launch_axes(num_cus, num_tokens, epr);
+        for (const auto& axis : axes) {
             pybind11::dict item;
             item["axis_name"] = axis.axis_name;
             pybind11::list cands;
@@ -567,7 +683,8 @@ void register_core_bindings(pybind11::module& m) {
 
     m.def("build_mega_moe_launch_config", &build_launch_config_from_dict,
           pybind11::arg("quant_mode"),
-          pybind11::arg("launch") = pybind11::dict());
+          pybind11::arg("launch") = pybind11::dict(),
+          pybind11::arg("buffer_layout") = "");
 
     m.def("list_mega_moe_kernels", &list_mega_moe_kernels_py,
           pybind11::arg("act_dtype"),
@@ -595,13 +712,15 @@ void register_core_bindings(pybind11::module& m) {
           pybind11::arg("num_cus"),
           pybind11::arg("num_tokens") = 0,
           pybind11::arg("epr") = 0,
-          pybind11::arg("launch_config") = LaunchConfig{});
+          pybind11::arg("launch_config") = LaunchConfig{},
+          pybind11::arg("capacity") = 0);
 
     m.def("suggest_mega_moe_launch_axes", &suggest_mega_moe_launch_axes_py,
           pybind11::arg("handle"),
           pybind11::arg("num_cus"),
           pybind11::arg("num_tokens"),
-          pybind11::arg("epr"));
+          pybind11::arg("epr"),
+          pybind11::arg("capacity") = 0);
 
     m.def("parse_mega_moe_kernel_id", &parse_mega_moe_kernel_id_py,
           pybind11::arg("kernel_id"));
