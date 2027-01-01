@@ -136,6 +136,8 @@ class Wfp4a8DecodeRunner(MegaMoeRunner):
         hidden: int,
         ih: int,
         rank: int,
+        *,
+        wfp4a8_prefill_cache: bool = False,
     ) -> Tuple[Any, Any]:
         import torch
 
@@ -145,7 +147,8 @@ class Wfp4a8DecodeRunner(MegaMoeRunner):
         w1_sf = torch.empty((epr, 2 * ih), device="cuda", dtype=torch.float32).uniform_(0.005, 0.02, generator=gen)
         w2_sf = torch.empty((epr, hidden), device="cuda", dtype=torch.float32).uniform_(0.005, 0.02, generator=gen)
         w1_pair, w2_pair = megamoe.transform_weights_for_mega_moe(
-            (w1_codes, w1_sf), (w2_codes, w2_sf), mode="wfp4a8"
+            (w1_codes, w1_sf), (w2_codes, w2_sf), mode="wfp4a8",
+            wfp4a8_prefill_cache=wfp4a8_prefill_cache,
         )
         return (w1_codes, w1_sf, w2_codes, w2_sf), (w1_pair, w2_pair)
 
@@ -210,6 +213,7 @@ class Wfp4a8DecodeRunner(MegaMoeRunner):
 
 
 WFP4A8_PREFILL = "wfp4a8_prefill"
+WFP4A8_PREFILL_FORMATS = ("fp8", "int8", "bf16")
 
 
 class Wfp4a8PrefillRunner(Wfp4a8DecodeRunner):
@@ -228,6 +232,7 @@ class Wfp4a8PrefillRunner(Wfp4a8DecodeRunner):
         hidden: int,
         ih: int,
         transport: str,
+        combine_dtype: str = "fp8",
     ) -> Any:
         return megamoe.get_symm_buffer_for_mega_moe(
             group=group,
@@ -238,6 +243,7 @@ class Wfp4a8PrefillRunner(Wfp4a8DecodeRunner):
             intermediate_hidden=ih,
             mode="wfp4a8",
             wfp4a8_decode=False,
+            combine_dtype=combine_dtype,
             peer_memory_mode=transport,
         )
 

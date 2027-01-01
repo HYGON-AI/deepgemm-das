@@ -58,7 +58,7 @@ MegaMoE AutoTune 是面向 MegaMoE 的**离线自动调优 + 在线零开销查�
 | 路径 | 状态 | 适用范围与运行期搜索轴 |
 | :--- | :--- | :--- |
 | **WFP4A8 Push Decode** | 已接入 | `decode_phased`，`gfx938`，`capacity ≤ 512`，V4.1 / V4.2 特化 + 对齐形状 Generic 兜底。<br>运行期轴：`split_k_threshold`（BM16、L1BN512、c≤2）、`fused_preprocess`（`T ≤ 64`）、`enable_ragg`（编译期门控 `BM ≥ 64` 且 `T ≥ 16`，复用 `split_k_threshold` 参数位）。 |
-| **WFP4A8 Prefill** | 已接入 | `wfp4a8_prefill`，BM64 / Packed8 / `l1_ngroup=1` / FP8 回传，按固定 `capacity` 隔离 Exact 表。<br>运行期轴：`num_dispatch_ctas`、成对的 `(prepull_experts, pull_ctas)`。 |
+| **WFP4A8 Prefill** | 已接入 | `wfp4a8_prefill`，BM64 / Packed8 / `l1_ngroup=1` / FP8、INT8、BF16 回传，按容量和回传格式隔离 Exact 表。<br>运行期轴：`num_dispatch_ctas`、成对的 `(prepull_experts, pull_ctas)`。 |
 | **WFP4A8 统一调优** | 已接入 | `buffer_layout: auto` 一次覆盖 `T=1..8192`，自动展开 Decode/Prefill 子用例并在重叠 Token 上生成 `init_policy_CU<cu>.json`（当前 V4.1/V4.2 切换点：`T≤128` 走 Decode，`T≥256` 走 Prefill）。 |
 | **FP8 / INT8 / W4A8** | 未接入 | 沿用原有路径，完全不受影响。 |
 
@@ -72,7 +72,7 @@ MegaMoE AutoTune 是面向 MegaMoE 的**离线自动调优 + 在线零开销查�
 
 | 层级 | 文件名模式 | 分桶键与匹配策略 |
 | :--- | :--- | :--- |
-| **Exact** | `E{e}_EP{ep}_TK{tk}_H{h}_IH{ih}_CU{cu}.json`（Prefill 附 `_CAP{cap}`） | Decode：按 `epe = T × TopK × EP / E` 升序 `bisect_left`；<br>Prefill：仅 Exact 层，按本地整数 `T` 精确匹配，额外校验 `capacity / input_bucket / return_format / l1_ngroup`。 |
+| **Exact** | `E{e}_EP{ep}_TK{tk}_H{h}_IH{ih}_CU{cu}.json`（Prefill 附 `_CAP{cap}`） | Decode：按 `epe = T × TopK × EP / E` 升序 `bisect_left`；<br>Prefill：仅 Exact 层，按本地实际行数 `T` 向上匹配，超过末桶回退 C++ 默认，额外校验 `capacity / input_bucket / return_format / l1_ngroup`。 |
 | **Shape** | `TK{tk}_H{h}_IH{ih}_CU{cu}.json` | 同形状跨 EP 共享（Decode/通用）。 |
 | **Default** | `DEFAULT_CU{cu}.json` | 同布局兜底（Decode/通用）。 |
 | **Init Policy** | `init_policy_CU<cu>.json` / `init_policy.json` | 跨布局（Decode vs Prefill）切换规则，按 `max_tokens_per_rank` 匹配。 |
@@ -120,7 +120,7 @@ python3 op_test/mega_tune/driver.py \
 ```
 
 - 单独调 Decode 或 Prefill 可改用 `cases/wfp4a8_decode_cases.yml` 或 `cases/wfp4a8_prefill_cases.yml`（可配合 `--only-cases`）。
-- **WFP4A8 Prefill 运行时关键注意（V4.2 `CAP ≥ 2048`）**：`wfp4a8_prefill.h` 在 `((2 * IH) / 512) % 4 == 0 && capacity >= 2048` 时默认 `l1_ngroup = 4`（命中 V4.2 `IH=2048`），会导致 `prefill_bucket()` 返回 `0`、`sym_buf.dispatcher` 为 `None` 而回退 BF16-return 路径。离线调优时 `worker_bench.py` 会强制 `W4A8_L1_NGROUP=1`；**线上若需让 V4.2 `CAP2048/4096/8192` 命中已调优的 FP8-return JSON，须显式设置 `W4A8_L1_NGROUP=1`**（V4.1 `IH=2304` 恒为 `l1_ngroup=1`，不受影响）。
+- 运行 Prefill 前请核对[权重打包、回传格式与配置兼容性](#prefill)。
 
 ### 第 3 步：核验报告与查表结果
 
@@ -145,6 +145,46 @@ DG_MEGA_BUILD_MODE=release_pruned python3 setup.py build_ext --inplace
 ---
 
 <a id="cli"></a>
+<a id="prefill"></a>
+### WFP4A8 Prefill 调优
+
+用 [统一用例](cases/wfp4a8_unified_cases.yml) 比较 Decode 和 Prefill。在两者都支持的档位，自动选路遵循统一离线调优生成的阶段策略。创建 SymmBuffer 时按对齐容量选择阶段，每次前向按实际输入行数 T 在该阶段内选核。
+
+原 CU72 Prefill 表中的 `b512_fp8`、`b1024_fp8` 和 `b8192_fp8` 对应旧实例。原始文件保留为 `.json.retired`，不会参与 AOT 裁剪、打包或选核。该设备重新调优前，Prefill 使用原生默认实例。更新时请在目标设备上用新扩展重新生成并回放，不能直接替换旧表中的实例名。
+
+用 [Prefill 专用用例](cases/wfp4a8_prefill_cases.yml) 分别调优三种回传格式。专用任务固定 `wfp4a8_decode=False`，仅生成按容量隔离的 Prefill 表。默认 FP8。可通过 YAML 顶层或单个 case 的 `return_format` 选择格式，命令行 `--combine-dtype` 优先。统一和 Decode 任务都不接受该覆盖项。每次更换格式或拓扑时使用独立的输出目录，重新生成配置时保持同样的选项。
+
+```bash
+# 在目标设备检查 V4.1 EP8 容量为 1024 时的候选和实际调度参数
+python3 -m deepgemm.mega.tune inspect \
+  --mode wfp4a8 --buffer-layout wfp4a8_prefill --shape 6,5120,2304 \
+  --experts 384 --ep 8 --capacity 1024 --tokens 256,1024
+
+# 单独测 V4.1 EP8、CAP1024 的 INT8 回传
+out=$(mktemp -d)
+python3 op_test/mega_tune/driver.py \
+  --cases op_test/mega_tune/cases/wfp4a8_prefill_cases.yml \
+  --combine-dtype int8 \
+  --only-cases v41_ep8_cap1024 --output-dir "$out" --config-root "$out/configs" \
+  --cache-mode cold --warmup 5 --iters 20 --repeats 5 --check-rank-imbalance
+
+# 在 64 CU 设备回放本次生成的表，检查实际加载路径及候选来源
+table="$out/configs/gfx938/wfp4a8/ipc/hipc_n32_tile256_bf8/wfp4a8_prefill/E384_EP8_TK6_H5120_IH2304_CAP1024_CU64_int8.json"
+test -f "$table" && DG_MEGA_CONFIG="$table" python3 -m deepgemm.mega.tune inspect \
+  --mode wfp4a8 --buffer-layout wfp4a8_prefill --shape 6,5120,2304 \
+  --experts 384 --ep 8 --capacity 1024 --tokens 1024 --combine-dtype int8
+```
+
+- YAML 每个 case 可指定 `capacity`，省略时取最大 T。向上对齐至 64 后校验所有 T。每个容量用不同的 case 名。`raw_results.meta.json` 记录各 case 的容量、输入布局、回传格式、已编译候选和空 rank 检查选项。Prefill 预处理统一写入 K8。共享 CSV 的 `input_bucket` 仅标记初始化时的首选调度，1024 对应常规调度（ID 保留 `matrix`），8192 对应 L2 与 Combine 重叠（`overlap`）。同一回传格式下，各模型已注册的调度共同参与选优。GEMM 按实际有效行数选择分块。旧 `m80` 表需要重新调优。
+- V4.2 EP8 特化固定使用 NG1，允许不设置 `W4A8_L1_NGROUP` 或显式设为 1。命中特化时设置 NG4 会报错。
+- WFP4A8 Prefill Generic 默认使用 NG1（每 256 列一组），与实际 token 数无关。可用 `W4A8_L1_NGROUP` 显式指定 1 至 4，要求 IH 能被 `256 × NGROUP` 整除。
+- 传入原始 FP4 编码和通道级 FP32 缩放因子，在初始化时调用 `transform_weights_for_mega_moe(..., mode="wfp4a8", tile256=True)` 生成 Packed8 权重。默认只分配原始权重。显存允许时，可传入 `wfp4a8_prefill_cache=True`，额外常驻一个等大的权重平面，保存后四个 wave 使用的预展开 BF8 片段。V4.2 EP8、V4.1 EP8、V4.1 EP4 每层每卡分别增加 576、810、1620 MiB，不含转换时的临时空间。
+- 若当前形状有可用的缓存实例，离线调优在计时前打包双平面权重。普通实例读平面 0，ID 中带 `_cache_` 的实例在大分块上同时使用平面 1。V4.2 EP8 支持 FP8 缓存实例，V4.1 支持 FP8、INT8。BF16 始终读取原始权重。`--cache-mode` 只控制计时前的硬件缓存状态。
+- 运行时同一 SymmBuffer 可以服务不同层。Dispatcher 按本次权重选择同一桶内的合法候选，单平面跳过缓存实例，双平面可以使用两类实例。显式指定缓存实例须传入双平面权重。没有合法表项时，C++ 对已打包双平面且 T ≥ 2048 的特化优先查找缓存实例，其他情况使用原始权重。旧的单平面表仍会选择普通实例，如需比较两种读取方式请重新调优。
+- Runner 固定 NG1，使用 Prefill CI 的分组 FP8 参考。先在均衡输入上逐 rank 校验有限值、余弦 ≥ 0.999 和相对 L2 ≤ 0.03。再对均衡与热点两种路由计时，分数为 0.6 × 均衡中位数 + 0.4 × 热点中位数。快速筛选、Stage 1 和 Stage 2 的 Graph 均捕获一次预处理和一次前向，包含 Prepare、通信、GEMM 与 Combine。C++ 默认与候选使用相同口径。权重打包、Graph 捕获和冷缓存清理不计时。成功行必须有 `includes_preprocess=1`。请用新目录调优，旧成绩不能用于续调或重新聚合。`--check-rank-imbalance` 在写入 OK 之前检查每个候选在含空 rank 的输入上有无 NaN 或 Inf，失败与超时的候选不参与选优。
+- Stage 2 搜索 `num_dispatch_ctas` 以及成对的 `prepull_experts`、`pull_ctas`。省略该对参数使用本档默认值，0/0 关闭预拉取。运行前清除 `W4A8_GRID`、`W4A8_NDISP`、`W4A8_WFP4A8_W8`、`W4A8_L1_PREPULL_EXPERTS` 和 `W4A8_L1_PULL_SMS` 等手动覆盖。
+- 配置按容量、拓扑、CU 与回传格式隔离。FP8 沿用 `_CU64.json`，INT8 和 BF16 分别以 `_CU64_int8.json` 和 `_CU64_bf16.json` 结尾。在同一容量内按本地实际行数 T 向上查找首个不小于 T 的桶。例如表中相邻桶为 3584 和 4096 时，3721 复用 4096 的配置，实际仍处理 3721 行。未指定的启动参数由 C++ 按实际 T 补齐。零行、超过末桶、元数据不匹配、显式回退或该桶无合法候选时走同阶段 C++ 默认，不跨桶搜索。建议将容量本身列入调优点。发布前另测含预处理的完整前向并核对各 rank 的派发。
+
 ## 三、常用命令、环境变量与回归测试速查
 
 ### 3.1 `inspect` / `driver.py` / `aggregate_configs.py`
@@ -187,7 +227,7 @@ python3 op_test/mega_tune/aggregate_configs.py \
 | `DG_MEGA_TACTIC` | 调试期强制选核（全名 / JSON / 通配符 + `:k=v`） | `DG_MEGA_TACTIC="*m64k128_n512x512_w8_s2_c2:enable_ragg=1"` |
 | `DG_MEGA_CONFIG` | 指定单个外部 JSON 替代默认目录查找 | `DG_MEGA_CONFIG=/tmp/my.json` |
 | `DG_MEGA_WFP4A8_DECODE` | 强制 WFP4A8 阶段：`1` Decode / `0` Prefill / `auto` | `DG_MEGA_WFP4A8_DECODE=0 python3 ...` |
-| `W4A8_L1_NGROUP` | WFP4A8 Prefill L1 量化组数；V4.2 `CAP≥2048` 设 `1` 以命中调优表 | `W4A8_L1_NGROUP=1 python3 ...` |
+| `W4A8_L1_NGROUP` | WFP4A8 Prefill 特化固定为 1，Generic 默认 1，允许显式指定 1 至 4 | `W4A8_L1_NGROUP=1 python3 ...` |
 
 > 离线调优前请取消 `DG_MEGA_TACTIC`、`DG_MEGA_CONFIG` 及手工 `W4A8_*` 覆盖，否则 `worker_bench.py` 会主动报错拦截。
 
@@ -350,7 +390,7 @@ const int kernel_ctrl = kTileSupportsRagg ? enable_ragg : split_k_thresh;
 <a id="faq"></a>
 ## 六、常见问题与排障（FAQ）
 
-- **V4.2 Prefill 在 `CAP ≥ 2048` 时运行时 `sym_buf.dispatcher` 为 `None`**：因 `IH=2048` 满足 `((2*IH)/512) % 4 == 0`，默认 `l1_ngroup=4` 会让 `prefill_bucket()` 返回 `0` 并回退 BF16-return 路径；如需命中已调优的 FP8-return JSON，请设置 `W4A8_L1_NGROUP=1`。
+- **V4.2 Prefill 是否需要手动设置 NG1？** 特化路径固定使用 NG1，无需设置环境变量。请清除旧的 NG4 覆盖项。
 - **报告出现 `NOISY cv=...`**：重复采样变异系数 `> 5%`，可能受外部抢占或 CPU 负载波动影响；请确认全卡独占、低负载后复测该 case。
 - **某档位回退 C++ 默认**：查看 `tune_report.md` 原因（缺基准、精度不达标、热点退化 `> 3%`、综合退化 `> 0.5%`）；不建议用 `--allow-missing-baseline` 绕过门禁直接发布。
 - **`--only-cases` 未更新 `DEFAULT_CU*` / `init_policy_CU*`**：这是 `partial_run` 默认保护；全量数据就绪后去掉 `--only-cases` 执行 `--emit-only` 即可（或显式 `--allow-partial-shared-overwrite`）。
